@@ -107,6 +107,8 @@ const MAX_DONE_PER_PEER = 256;
  * @param {Record<string, Command>} init.commands
  * @param {('INVITATION' | 'IN_BAND')[]} [init.pairingModes]
  * @param {boolean} [init.confirmInvitations] a human confirms invitation pairings too (PENDING + SAS)
+ * @param {boolean} [init.requireDid] refuse a pairing that binds no DID, with DID_REQUIRED
+ *   (ucep-auth.md §9), for an extension whose document requires one
  * @param {{ grants?: import('./store.js').KeyValue<Grant>, invitations?: import('./store.js').KeyValue<StoredInvitation> }} [init.store]
  * @param {number} [init.grantLifetimeMs] 0: grants do not expire
  * @param {() => number} [init.now] ms
@@ -122,6 +124,7 @@ export function createProvider({
 	commands,
 	pairingModes = ['INVITATION', 'IN_BAND'],
 	confirmInvitations = false,
+	requireDid = false,
 	store = {},
 	grantLifetimeMs = 0,
 	now = () => Date.now(),
@@ -297,6 +300,7 @@ export function createProvider({
 		if (!constantTimeEqual(expected, req.proof ?? new Uint8Array())) {
 			return failed('PAIRING_PROOF_INVALID');
 		}
+		if (requireDid && !req.did) return failed('DID_REQUIRED');
 		const hash = await transcriptHash(transcript);
 		if (req.did && !(await verifyDidProof(req.did, req.didProof ?? {}, hash))) {
 			return failed('DID_SIGNATURE_INVALID');
@@ -383,6 +387,10 @@ export function createProvider({
 					nonceP: p.nonceP
 				})
 			);
+			if (requireDid && !req.did) {
+				inBand.delete(req.pairingId);
+				return denied('DID_REQUIRED');
+			}
 			if (req.did && !(await verifyDidProof(req.did, req.didProof ?? {}, hash))) {
 				inBand.delete(req.pairingId);
 				return denied('DID_SIGNATURE_INVALID');
@@ -416,13 +424,14 @@ export function createProvider({
 	/** @param {any} req the CommandRequest @param {import('@libp2p/interface').Connection} connection */
 	async function command(req, connection) {
 		const peer = connection.remotePeer.toString();
-		/** @param {string} code @param {string} [error] */
-		const fail = (code, error = '') => ({
+		/** @param {string} code @param {string} [error] @param {string} [data] JSON */
+		const fail = (code, error = '', data = undefined) => ({
 			command: {
 				requestId: req.requestId,
 				success: false,
 				errorCode: code,
 				error,
+				...(data === undefined ? {} : { data }),
 				timestamp: BigInt(now())
 			}
 		});
@@ -477,7 +486,7 @@ export function createProvider({
 	/**
 	 * @param {any} req @param {Command} c @param {Grant | null} g
 	 * @param {import('@libp2p/interface').Connection} connection
-	 * @param {(code: string, error?: string) => any} fail
+	 * @param {(code: string, error?: string, data?: string) => any} fail
 	 */
 	async function run(req, c, g, connection, fail) {
 		const peer = connection.remotePeer.toString();
@@ -498,6 +507,7 @@ export function createProvider({
 		if (c.validate && !c.validate(argsJson, req.args)) return fail('INVALID_ARGUMENTS');
 
 		const limited = isLimited(connection);
+		const max = limited ? LIMITS.limitedResponse : limits.response;
 		let data;
 		try {
 			data = await c.handler({
@@ -509,11 +519,10 @@ export function createProvider({
 				limited
 			});
 		} catch (error) {
-			if (error instanceof UcepError) return fail(error.code, error.message);
+			if (error instanceof UcepError) return fail(error.code, error.message, errorData(error, max));
 			return fail('INTERNAL');
 		}
 		const text = data === undefined ? undefined : JSON.stringify(data);
-		const max = limited ? LIMITS.limitedResponse : limits.response;
 		if (text !== undefined && new TextEncoder().encode(text).length > max - 256) {
 			return fail('TOO_LARGE', limited ? 'open a direct connection first' : '');
 		}
@@ -521,6 +530,25 @@ export function createProvider({
 		return {
 			command: { requestId: req.requestId, success: true, data: text, timestamp: BigInt(now()) }
 		};
+	}
+
+	/**
+	 * What a handler's UcepError says besides its code, as JSON: dropped, not failed, when it
+	 * cannot be written as JSON or would not fit the answer, so the consumer still gets the code.
+	 *
+	 * @param {UcepError} error @param {number} max the most bytes the answer may take
+	 */
+	function errorData(error, max) {
+		if (error.data === undefined) return undefined;
+		let text;
+		try {
+			text = JSON.stringify(error.data);
+		} catch {
+			return undefined;
+		}
+		if (text === undefined) return undefined;
+		const size = new TextEncoder().encode(text + error.message).length;
+		return size > max - 256 ? undefined : text;
 	}
 
 	/**
