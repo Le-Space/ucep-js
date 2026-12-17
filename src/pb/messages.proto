@@ -143,6 +143,7 @@ enum ErrorCode {
   PAIRING_DISABLED = 27;                  // in-band outside a pairing window, or mode not offered
   PAIRING_UNKNOWN = 28;                   // in-band: no such pending pairing for this peer
   COMMITMENT_MISMATCH = 29;               // in-band: reveal does not match the commitment
+  DID_REQUIRED = 30;                      // pairing: the extension requires a bound DID (ucep-auth.md §9)
 }
 
 // ---------------------------------------------------------------- pairing (since 0.2)

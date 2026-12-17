@@ -6,7 +6,7 @@ Spec: [Le-Space/ucep-spec](https://github.com/Le-Space/ucep-spec) (Working Draft
 
 - **Provider**: serves an extension on `/uc/extension/{id}/{version}`, answers the manifest, runs commands, checks grants and scopes, keeps idempotent results, refuses answers too large for a relayed connection.
 - **Consumer**: finds extensions through identify (never through pubsub), keeps a catalogue with online / withdrawn / offline status, adds providers by PeerId, multiaddr or provider link, calls commands.
-- **Pairing**: with an invitation (QR code or link, `web+ucep:pair?…`, HMAC proof bound to both PeerIds), or in-band over libp2p (commit and reveal, the same six-digit code on both screens, the provider's human approves). Optional DID binding: `did:key` Ed25519 or P-256, signed directly or by a passkey (WebAuthn).
+- **Pairing**: with an invitation (QR code or link, `web+ucep:pair?…`, HMAC proof bound to both PeerIds), or in-band over libp2p (commit and reveal, the same six-digit code on both screens, the provider's human approves). Optional DID binding: `did:key` Ed25519 or P-256, signed directly or by a passkey (WebAuthn); a provider can require it.
 - Plain JavaScript (ESM, JSDoc), libp2p 3, WebCrypto only: runs in browsers and in Node 22+.
 
 How it runs between peers, step by step, and the extensions in use today: [docs/sequences.md](docs/sequences.md).
@@ -46,6 +46,10 @@ provider.events.addEventListener('pairing:pending', ({ detail }) => {
 // The code is required: without the one the other app shows, nothing is approved.
 await provider.approve(id, { code: typedByHuman });
 ```
+
+**A required DID.** An extension whose document requires a bound DID (ucep-auth.md §9) passes `requireDid: true`: a pairing that binds none is refused with `DID_REQUIRED`, after the proof and before the DID's signature is checked, in both modes.
+
+**Saying more than the code.** A handler throws `new UcepError(code, message, { data })`, for example `new UcepError('INVALID_ARGUMENTS', 'ref: unknown-card', { data: { field: 'ref', reason: 'unknown-card' } })`. The consumer's `call` rejects with a `UcepError` whose `data` is the JSON as sent. Data that cannot be written as JSON, or would not fit the answer, is dropped and the code still arrives. A failed answer is never kept for idempotency, so the same `requestId` runs again.
 
 ## Consumer
 
@@ -95,6 +99,7 @@ npm test
 - DID binding with fresh Ed25519 and P-256 keys, including a passkey assertion;
 - two and three real libp2p nodes over the in-memory transport (Noise, Yamux, identify): discovery and manifest, scopes and error codes, idempotency, both pairing modes, a DID bound and a DID faked, revocation and unpairing, a provider going offline and an extension withdrawn;
 - limits per extension: a provider stating 1 MiB and consumers with and without a limit of their own, an older provider stating none, a request over the limit failing locally, a longer length prefix refused before buffering, a limited relayed connection at 64 KiB and a generous relay carrying the stated limit;
+- error data and a required DID: `data` on a failed command, dropped when too large or no JSON, a failed idempotent command run again, `DID_REQUIRED` in both pairing modes and only after a wrong proof is told;
 - hardening: two peers racing for one invitation, a grant revoked while its command runs, a retry while an idempotent command still runs, the bound on kept results, approving without the code, an overlong `did:key`.
 
 ## Protobuf

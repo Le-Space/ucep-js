@@ -1593,6 +1593,7 @@ var ext;
     ErrorCode2["PAIRING_DISABLED"] = "PAIRING_DISABLED";
     ErrorCode2["PAIRING_UNKNOWN"] = "PAIRING_UNKNOWN";
     ErrorCode2["COMMITMENT_MISMATCH"] = "COMMITMENT_MISMATCH";
+    ErrorCode2["DID_REQUIRED"] = "DID_REQUIRED";
   })(ErrorCode = ext2.ErrorCode || (ext2.ErrorCode = {}));
   let __ErrorCodeValues;
   ((__ErrorCodeValues2) => {
@@ -1617,6 +1618,7 @@ var ext;
     __ErrorCodeValues2[__ErrorCodeValues2["PAIRING_DISABLED"] = 27] = "PAIRING_DISABLED";
     __ErrorCodeValues2[__ErrorCodeValues2["PAIRING_UNKNOWN"] = 28] = "PAIRING_UNKNOWN";
     __ErrorCodeValues2[__ErrorCodeValues2["COMMITMENT_MISMATCH"] = 29] = "COMMITMENT_MISMATCH";
+    __ErrorCodeValues2[__ErrorCodeValues2["DID_REQUIRED"] = 30] = "DID_REQUIRED";
   })(__ErrorCodeValues || (__ErrorCodeValues = {}));
   ((ErrorCode2) => {
     ErrorCode2.codec = () => {

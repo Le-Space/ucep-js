@@ -44,6 +44,21 @@ const CHECK_INTERVAL_MS = 60_000;
 const UPGRADE_INTERVAL_MS = 60_000;
 
 /**
+ * What a failed command's `data` says besides the code: the JSON as sent, or nothing when there
+ * is none or it is no JSON (the code still counts).
+ *
+ * @param {string | undefined} text
+ */
+function dataOf(text) {
+	if (text === undefined) return undefined;
+	try {
+		return JSON.parse(text);
+	} catch {
+		return undefined;
+	}
+}
+
+/**
  * @typedef {object} CatalogueEntry one extension on one provider (ucep.md §4.1)
  * @property {string} peerId
  * @property {string} protocol
@@ -543,7 +558,7 @@ export function createConsumer({
 			if (!c || c.requestId !== id) throw new UcepError('INTERNAL', 'answer to another request');
 			if (!c.success) {
 				const code = c.errorCode && c.errorCode !== 'ERROR_UNSPECIFIED' ? c.errorCode : 'INTERNAL';
-				throw new UcepError(code, c.error || code);
+				throw new UcepError(code, c.error || code, { data: dataOf(c.data) });
 			}
 			return c.data === undefined ? undefined : JSON.parse(c.data);
 		},
