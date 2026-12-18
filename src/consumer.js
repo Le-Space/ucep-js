@@ -13,6 +13,7 @@ import { multiaddr } from '@multiformats/multiaddr';
 import { pbStream } from '@libp2p/utils';
 
 import { randomBytes, sha256, toBase64url } from './crypto.js';
+import { canonicalDidKey } from './did.js';
 import { parseInvitation, parseProviderInput } from './links.js';
 import { ext } from './pb/messages.js';
 import {
@@ -83,7 +84,9 @@ function dataOf(text) {
  * @param {object} init
  * @param {import('@libp2p/interface').Libp2p} init.libp2p
  * @param {string} [init.label] shown to the provider's human, e.g. "Belege, Laptop"
- * @param {string} [init.did] bind this DID to pairings (ucep-auth.md §9)
+ * @param {string} [init.did] bind this DID to pairings (ucep-auth.md §9): a `did:key` with an
+ *   Ed25519 or a P-256 key; a P-256 key spelled with the uncompressed point is bound in the
+ *   compressed spelling (`canonicalDidKey`)
  * @param {(transcriptHash: Uint8Array) => Promise<import('./did.js').DidProof>} [init.signDid] proves `did`
  * @param {{ grants?: import('./store.js').KeyValue<ConsumerGrant>, catalogue?: import('./store.js').KeyValue<CatalogueEntry> }} [init.store]
  * @param {() => number} [init.now]
@@ -113,6 +116,21 @@ export function createConsumer({
 	const changed = () => events.dispatchEvent(new CustomEvent('catalogue:change'));
 	const key = (/** @type {string} */ peer, /** @type {string} */ protocol) => `${peer}|${protocol}`;
 	const grantKey = (/** @type {string} */ peer, /** @type {string} */ id) => `${peer}|${id}`;
+
+	/**
+	 * The DID a pairing binds, in the spelling a provider verifies: a passkey provider may spell
+	 * its P-256 `did:key` with the uncompressed point, which becomes the compressed one. Same key,
+	 * same proof. A DID no provider could verify is refused here, before anything is sent, with
+	 * the code the provider would answer.
+	 */
+	function boundDid() {
+		if (!did) return '';
+		try {
+			return canonicalDidKey(did);
+		} catch (e) {
+			throw new UcepError('DID_SIGNATURE_INVALID', `did: ${/** @type {Error} */ (e).message}`);
+		}
+	}
 
 	/**
 	 * An open connection to the peer, a direct one first; null when there is none.
@@ -573,6 +591,7 @@ export function createConsumer({
 		async pairWithInvitation(text, { scopes, onCode, timeoutMs = 120_000 } = {}) {
 			const inv = parseInvitation(text);
 			if (Math.floor(now() / 1000) > inv.expiresAt) throw new UcepError('INVITATION_EXPIRED');
+			const bound = boundDid();
 			const requested = scopes ?? inv.scopes;
 			const { connection, protocols } = await dialIdentified(inv.providerPeerId, inv.addrs);
 			// Only the peer the invitation names (§5.1, step 2).
@@ -595,7 +614,7 @@ export function createConsumer({
 				providerPeerId: peer,
 				consumerPeerId: libp2p.peerId.toString(),
 				scopes: requested,
-				did
+				did: bound
 			});
 			const hash = await transcriptHash(transcript);
 			const request = {
@@ -605,8 +624,8 @@ export function createConsumer({
 					scopes: requested,
 					proof: await pairingProof(inv.secret, transcript),
 					label,
-					did,
-					didProof: did && signDid ? await signDid(hash) : undefined,
+					did: bound,
+					didProof: bound && signDid ? await signDid(hash) : undefined,
 					timestamp: BigInt(now())
 				}
 			};
@@ -632,6 +651,7 @@ export function createConsumer({
 		 * @param {{ scopes: string[], onCode: (sas: string) => void, timeoutMs?: number }} options
 		 */
 		async pairInBand(peer, extensionId, { scopes, onCode, timeoutMs = 120_000 }) {
+			const bound = boundDid();
 			const protocol = await protocolOf(peer, extensionId);
 			const nonceC = randomBytes(32);
 			const first = pairResult(
@@ -655,7 +675,7 @@ export function createConsumer({
 					providerPeerId: peer,
 					consumerPeerId: libp2p.peerId.toString(),
 					scopes,
-					did,
+					did: bound,
 					nonceC,
 					nonceP: first.nonce
 				})
@@ -667,8 +687,8 @@ export function createConsumer({
 					scopes,
 					label,
 					nonce: nonceC,
-					did,
-					didProof: did && signDid ? await signDid(hash) : undefined,
+					did: bound,
+					didProof: bound && signDid ? await signDid(hash) : undefined,
 					timestamp: BigInt(now())
 				}
 			};

@@ -6,7 +6,7 @@ Spec: [Le-Space/ucep-spec](https://github.com/Le-Space/ucep-spec) (Working Draft
 
 - **Provider**: serves an extension on `/uc/extension/{id}/{version}`, answers the manifest, runs commands, checks grants and scopes, keeps idempotent results, refuses answers too large for a relayed connection.
 - **Consumer**: finds extensions through identify (never through pubsub), keeps a catalogue with online / withdrawn / offline status, adds providers by PeerId, multiaddr or provider link, calls commands.
-- **Pairing**: with an invitation (QR code or link, `web+ucep:pair?…`, HMAC proof bound to both PeerIds), or in-band over libp2p (commit and reveal, the same six-digit code on both screens, the provider's human approves). Optional DID binding: `did:key` Ed25519 or P-256, signed directly or by a passkey (WebAuthn); a provider can require it.
+- **Pairing**: with an invitation (QR code or link, `web+ucep:pair?…`, HMAC proof bound to both PeerIds), or in-band over libp2p (commit and reveal, the same six-digit code on both screens, the provider's human approves). Optional DID binding: `did:key` Ed25519 or P-256 (in either spelling of the point), signed directly or by a passkey (WebAuthn); a provider can require it.
 - Plain JavaScript (ESM, JSDoc), libp2p 3, WebCrypto only: runs in browsers and in Node 22+.
 
 How it runs between peers, step by step, and the extensions in use today: [docs/sequences.md](docs/sequences.md).
@@ -69,6 +69,12 @@ await consumer.pairInBand(peerId, 'invoice', {
 const result = await consumer.call(peerId, 'invoice', 'create-eigenbeleg', { reason: '…' });
 ```
 
+**Binding a DID.** `createConsumer({ libp2p, label, did, signDid })` binds `did` to every pairing (ucep-auth.md §9); `signDid(transcriptHash)` returns the proof: `RAW`, or `WEBAUTHN` from a passkey assertion with the hash as its challenge.
+
+- A passkey provider may spell its P-256 `did:key` with the uncompressed point (multicodec `0x1200`, then `0x04 ‖ x ‖ y`, 65 bytes). The did:key spec and the provider use the compressed one (33 bytes), so the consumer binds that spelling. It is the same key, and the signature does not change: pass the DID as you have it.
+- `canonicalDidKey(did)` gives the same spelling to an app that stores or shows the DID.
+- A DID no provider could verify fails the pairing at once with `UcepError` `DID_SIGNATURE_INVALID`, before anything is sent. That covers a DID that is not a `did:key`, another key type, and a point not on P-256.
+
 Through a relay (two browsers), the consumer reuses the connection it has: libp2p would open a new relayed connection for every call, and a provider refuses more than five a second from the relay's address. Once a minute per peer it lets libp2p dial anyway, which may come back direct (WebRTC).
 
 ## Limits per extension
@@ -99,6 +105,7 @@ npm test
 - DID binding with fresh Ed25519 and P-256 keys, including a passkey assertion;
 - two and three real libp2p nodes over the in-memory transport (Noise, Yamux, identify): discovery and manifest, scopes and error codes, idempotency, both pairing modes, a DID bound and a DID faked, revocation and unpairing, a provider going offline and an extension withdrawn;
 - limits per extension: a provider stating 1 MiB and consumers with and without a limit of their own, an older provider stating none, a request over the limit failing locally, a longer length prefix refused before buffering, a limited relayed connection at 64 KiB and a generous relay carrying the stated limit;
+- a P-256 `did:key` in either spelling: the uncompressed one pairs in both modes and is bound and shown in the compressed one, the compressed one still pairs, and a DID no provider could verify is refused before anything is sent;
 - error data and a required DID: `data` on a failed command, dropped when too large or no JSON, a failed idempotent command run again, `DID_REQUIRED` in both pairing modes and only after a wrong proof is told;
 - hardening: two peers racing for one invitation, a grant revoked while its command runs, a retry while an idempotent command still runs, the bound on kept results, approving without the code, an overlong `did:key`.
 

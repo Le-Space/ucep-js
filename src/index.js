@@ -31,6 +31,6 @@ export {
 	shortAuthString,
 	transcriptHash
 } from './transcript.js';
-export { parseDidKey, verifyDidProof } from './did.js';
+export { canonicalDidKey, parseDidKey, verifyDidProof } from './did.js';
 export { memoryStore } from './store.js';
 export { ext as messages } from './pb/messages.js';
