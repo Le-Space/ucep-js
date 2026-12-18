@@ -27,7 +27,6 @@
     "@libp2p/peer-id": "6.0.15",
     "@libp2p/utils": "7.4.1",
     "@multiformats/multiaddr": "13.0.3",
-    "libp2p": "3.3.11",
     "protons-runtime": "8.0.1",
     "uint8arraylist": "3.0.2",
     "uint8arrays": "6.1.1"
@@ -40,6 +39,7 @@
     "@libp2p/memory": "2.0.28",
     "@libp2p/websockets": "^10.1.17",
     "esbuild": "0.28.2",
+    "libp2p": "3.3.11",
     "prettier": "3.6.2",
     "protons": "10.0.5"
   }
