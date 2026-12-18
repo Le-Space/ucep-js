@@ -5,7 +5,7 @@ import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { concat, sha256, toBase64url, utf8 } from '../src/crypto.js';
-import { parseDidKey, verifyDidProof } from '../src/did.js';
+import { canonicalDidKey, parseDidKey, verifyDidProof } from '../src/did.js';
 
 const subtle = globalThis.crypto.subtle;
 const B58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
@@ -63,6 +63,57 @@ describe('did:key', () => {
 		assert.equal(parsed.type, 'P-256');
 		assert.deepEqual(parsed.publicKey, p.raw);
 		assert.throws(() => parseDidKey('did:web:example.com'));
+	});
+
+	test('canonicalDidKey: a P-256 key spelled uncompressed becomes the compressed spelling', async () => {
+		// both parities of y, so both prefixes (0x02, 0x03) come up
+		const parities = new Set();
+		for (let i = 0; i < 64 && parities.size < 2; i++) {
+			const p = await p256Did();
+			const long = `did:key:z${base58btc(concat(Uint8Array.of(0x80, 0x24), p.raw))}`;
+			assert.equal(canonicalDidKey(long), p.did);
+			assert.equal(canonicalDidKey(p.did), p.did, 'the compressed spelling stays');
+			parities.add(p.raw[64] & 1);
+		}
+		assert.equal(parities.size, 2);
+		const ed = await ed25519Did();
+		assert.equal(canonicalDidKey(ed.did), ed.did, 'Ed25519 stays');
+	});
+
+	test('canonicalDidKey refuses what no provider would take', async () => {
+		const p = await p256Did();
+		const didOf = (/** @type {Uint8Array} */ bytes) => `did:key:z${base58btc(bytes)}`;
+		const offCurve = p.raw.slice();
+		offCurve[64] ^= 1;
+		const wrongPrefix = p.raw.slice();
+		wrongPrefix[0] = 5;
+		const xTooBig = concat(Uint8Array.of(4), new Uint8Array(32).fill(0xff), p.raw.slice(33));
+		const compressed = concat(Uint8Array.of(2 + (p.raw[64] & 1)), p.raw.slice(1, 33));
+		for (const did of [
+			didOf(concat(Uint8Array.of(0x80, 0x24), offCurve)),
+			didOf(concat(Uint8Array.of(0x80, 0x24), wrongPrefix)),
+			didOf(concat(Uint8Array.of(0x80, 0x24), xTooBig)),
+			didOf(concat(Uint8Array.of(0x80, 0x24), p.raw.slice(0, 64))), // a byte short
+			didOf(concat(Uint8Array.of(0xe7, 0x01), compressed)), // secp256k1
+			'did:web:example.org',
+			`did:key:z${'2'.repeat(130)}`
+		]) {
+			assert.throws(() => canonicalDidKey(did), did);
+		}
+	});
+
+	test('the wire stays strict: a proof under the uncompressed spelling does not verify', async () => {
+		const hash = await sha256(utf8('ucep-pair-v1\ncards\n…'));
+		const p = await p256Did();
+		const long = `did:key:z${base58btc(concat(Uint8Array.of(0x80, 0x24), p.raw))}`;
+		const signature = new Uint8Array(
+			await subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, p.keys.privateKey, hash)
+		);
+		assert.equal(await verifyDidProof(long, { format: 'RAW', signature }, hash), false);
+		assert.equal(
+			await verifyDidProof(canonicalDidKey(long), { format: 'RAW', signature }, hash),
+			true
+		);
 	});
 
 	test('RAW: Ed25519 and P-256 signatures over the transcript hash', async () => {

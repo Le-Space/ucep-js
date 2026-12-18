@@ -27,6 +27,20 @@ function base58btcDecode(text) {
 	return Uint8Array.from([...new Array(zeros).fill(0), ...bytes]);
 }
 
+/** @param {Uint8Array} bytes */
+function base58btcEncode(bytes) {
+	let n = 0n;
+	for (const b of bytes) n = (n << 8n) | BigInt(b);
+	let text = '';
+	while (n > 0n) {
+		text = B58[Number(n % 58n)] + text;
+		n /= 58n;
+	}
+	let zeros = 0;
+	while (bytes[zeros] === 0) zeros++;
+	return '1'.repeat(zeros) + text;
+}
+
 // P-256 curve constants, to decompress a public key (WebCrypto takes only uncompressed ones).
 const P = 2n ** 256n - 2n ** 224n + 2n ** 192n + 2n ** 96n - 1n;
 const B = 0x5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604bn;
@@ -47,6 +61,10 @@ function modPow(base, exp, mod) {
 /** @param {bigint} n */
 const bytes32 = (n) =>
 	Uint8Array.from(n.toString(16).padStart(64, '0').match(/../g) ?? [], (h) => parseInt(h, 16));
+
+/** @param {Uint8Array} bytes big-endian */
+const bigint = (bytes) =>
+	BigInt(`0x${Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('') || '0'}`);
 
 /** 33-byte compressed → 65-byte uncompressed P-256 point. @param {Uint8Array} compressed */
 export function decompressP256(compressed) {
@@ -79,6 +97,34 @@ export function parseDidKey(did) {
 		return { type: 'P-256', publicKey: decompressP256(bytes.slice(2)) };
 	}
 	throw new Error('Unsupported did:key type');
+}
+
+/**
+ * The spelling of a `did:key` that a provider verifies (ucep-auth.md §9) and the did:key spec
+ * uses: for P-256 the compressed point (33 bytes). Some passkey providers spell the same P-256 key
+ * with the uncompressed point (multicodec 0x1200, then 0x04 ‖ x ‖ y, 65 bytes); that becomes the
+ * compressed spelling. The key, and every signature it makes, stay the same. Any other `did:key`
+ * a provider takes (Ed25519, P-256 already compressed) comes back unchanged.
+ *
+ * @param {string} did
+ * @returns {string}
+ * @throws when `did` is not a `did:key` with an Ed25519 or a P-256 key, or its point is not on P-256
+ */
+export function canonicalDidKey(did) {
+	if (typeof did !== 'string' || did.length > 128) throw new Error('did:key too long');
+	if (!did.startsWith('did:key:z')) throw new Error('Only did:key with base58btc is supported');
+	const bytes = base58btcDecode(did.slice('did:key:z'.length));
+	if (bytes[0] === 0x80 && bytes[1] === 0x24 && bytes.length === 67) {
+		if (bytes[2] !== 4) throw new Error('Not an uncompressed P-256 key');
+		const x = bigint(bytes.slice(3, 35));
+		const y = bigint(bytes.slice(35));
+		const rhs = (((x * x * x - 3n * x + B) % P) + P) % P;
+		if (x >= P || y >= P || (y * y) % P !== rhs) throw new Error('Not a point on P-256');
+		const compressed = concat(Uint8Array.of(0x80, 0x24, 2 | Number(y & 1n)), bytes.slice(3, 35));
+		return `did:key:z${base58btcEncode(compressed)}`;
+	}
+	parseDidKey(did); // throws for anything a provider would not take
+	return did;
 }
 
 /** An ASN.1 DER ECDSA signature → IEEE P1363 (r ‖ s, 64 bytes). @param {Uint8Array} der */
