@@ -28,8 +28,12 @@ const ADDRESS_KEPT_MS = 30 * 24 * 3600 * 1000;
 const PROVED_NOTE_MS = 24 * 3600 * 1000;
 /** Multiaddrs kept per address. */
 const MAX_ADDRS = 6;
-/** Longer than this no call waits for a provider's limit; it is told instead. */
-const MAX_WAIT_MS = 5_000;
+/**
+ * The most a sign-in waits for the `retryAfterMs` it was given (§6.3). Both limits of a provider
+ * count within one minute; a larger value counts as this one, since a peer that proved nothing must
+ * not decide how long a consumer waits.
+ */
+const MAX_WAIT_MS = 60_000;
 
 /**
  * @typedef {object} GrantAddress where a grant was proved (§6.5)
@@ -183,12 +187,23 @@ export function createSignIn({
 		return run;
 	}
 
-	/** @param {number} attempt from 0 @param {AbortSignal | undefined} signal @param {number} [least] */
+	/**
+	 * The pause before a sign-in is started again: each next one is twice as long, and never shorter
+	 * than the `retryAfterMs` the provider gave. It ends with the signal.
+	 *
+	 * @param {number} attempt from 0 @param {AbortSignal | undefined} signal @param {number} [least] ms
+	 */
 	async function pause(attempt, signal, least = 0) {
 		signal?.throwIfAborted();
-		await new Promise((resolve) => setTimeout(resolve, Math.max(pauseMs * 2 ** attempt, least)));
-		signal?.throwIfAborted();
+		/** @type {any} */ let timer;
+		const over = new Promise((resolve) => {
+			timer = setTimeout(resolve, Math.max(pauseMs * 2 ** attempt, least));
+		});
+		await until(over, signal).finally(() => clearTimeout(timer));
 	}
+
+	/** The `retryAfterMs` of an answer as far as it counts, in ms. @param {any} answer */
+	const waitFor = (answer) => Math.min(Number(answer?.retryAfterMs ?? 0n), MAX_WAIT_MS);
 
 	/**
 	 * The grants with a secret that are for an extension at an address, the newest first. Read from
@@ -377,8 +392,9 @@ export function createSignIn({
 	 * @param {string} protocol
 	 * @param {ConnectionState} state
 	 * @param {AbortSignal | undefined} signal
-	 * @returns {Promise<'proved' | 'refused' | 'nothing'>} `refused`: it does not hold the grant;
-	 *   `nothing`: no answer, or one that proves nothing, which is worth another try
+	 * @returns {Promise<{ outcome: 'proved' | 'refused' | 'nothing', retryAfterMs?: number }>}
+	 *   `refused`: it does not hold the grant; `nothing`: no answer, or one that proves nothing,
+	 *   which is worth another try, after `retryAfterMs`
 	 */
 	async function ask(grant, connection, protocol, state, signal) {
 		const secret = fromHex(grant.secretHex);
@@ -407,11 +423,13 @@ export function createSignIn({
 			{ signal }
 		);
 		const a = res.signIn;
-		if (a?.status === 'DENIED' && a.errorCode === 'SIGN_IN_FAILED') return 'refused';
-		if (a?.status !== 'PENDING') return 'nothing';
-		if (!isId(a.signInId) || !is32(a.nonce) || !is32(a.proof)) return 'refused';
+		if (a?.status === 'DENIED' && a.errorCode === 'SIGN_IN_FAILED') return { outcome: 'refused' };
+		if (a?.status !== 'PENDING') return { outcome: 'nothing', retryAfterMs: waitFor(a) };
+		if (!isId(a.signInId) || !is32(a.nonce) || !is32(a.proof)) return { outcome: 'refused' };
 		const transcript = signInTranscript({ ...lines, signInId: a.signInId, nonceP: a.nonce });
-		if (!constantTimeEqual(await signInProofP(secret, transcript), a.proof)) return 'refused';
+		if (!constantTimeEqual(await signInProofP(secret, transcript), a.proof)) {
+			return { outcome: 'refused' };
+		}
 		state.proved.add(grant.grantId);
 		state.pending = {
 			grantId: grant.grantId,
@@ -419,7 +437,7 @@ export function createSignIn({
 			transcript,
 			at: Date.now()
 		};
-		return 'proved';
+		return { outcome: 'proved' };
 	}
 
 	/**
@@ -435,8 +453,10 @@ export function createSignIn({
 		const protocol = await protocolAt(peerId, addrs, grant.extensionId, version);
 		/** @type {unknown} */
 		let last;
+		let least = 0;
 		for (let attempt = 0; attempt < TRIES; attempt++) {
-			if (attempt) await pause(attempt - 1, signal);
+			if (attempt) await pause(attempt - 1, signal, least);
+			least = 0;
 			const limit = AbortSignal.timeout(quick ? TIMEOUTS.online : TIMEOUTS.answer);
 			const connection = await connect(
 				peerId,
@@ -448,11 +468,12 @@ export function createSignIn({
 			const state = stateOf(connection, grant.extensionId);
 			const at = { grant, peerId, protocol, connection, state };
 			if (state.proved.has(grant.grantId)) return at;
-			let outcome;
+			/** @type {Awaited<ReturnType<typeof ask>>} */
+			let answer;
 			try {
-				outcome = await inTurn(state, async () =>
+				answer = await inTurn(state, async () =>
 					state.proved.has(grant.grantId)
-						? 'proved'
+						? { outcome: 'proved' }
 						: ask(grant, connection, protocol, state, signal)
 				);
 			} catch (error) {
@@ -460,9 +481,10 @@ export function createSignIn({
 				last = error;
 				continue;
 			}
-			if (outcome === 'proved') return at;
-			if (outcome === 'refused') break;
+			if (answer.outcome === 'proved') return at;
+			if (answer.outcome === 'refused') break;
 			last = undefined;
+			least = answer.retryAfterMs ?? 0;
 		}
 		throw notProved(grant, peerId, last);
 	}
@@ -569,7 +591,7 @@ export function createSignIn({
 			for (let attempt = 0; !live(); attempt++) {
 				const failed = await tryOnce(at, signal);
 				if (!failed) return;
-				const { answer, cause } = failed;
+				const { answer, cause, retryAfterMs = waitFor(answer) } = failed;
 				const code = errorCodeOf(answer?.errorCode, 'SIGN_IN_FAILED');
 				if (code === 'GRANT_EXPIRED') throw expired(grant, peerId);
 				if (code === 'STATEMENT_REFUSED') {
@@ -587,8 +609,7 @@ export function createSignIn({
 				// It had proved the grant, so this is no refusal: start again, a few times, on
 				// the connection there is then.
 				if (connection.status !== 'open') throw new NotSent(cause ?? new Error('it closed'));
-				const retryAfterMs = Number(answer?.retryAfterMs ?? 0n);
-				if (attempt + 1 >= TRIES || retryAfterMs > MAX_WAIT_MS) {
+				if (attempt + 1 >= TRIES) {
 					throw new UcepError(code, 'the sign-in did not succeed', {
 						signIn: { ...known, ...(retryAfterMs ? { retryAfterMs } : {}) },
 						...(cause === undefined ? {} : { cause })
@@ -604,8 +625,8 @@ export function createSignIn({
 	 *
 	 * @param {At} at
 	 * @param {AbortSignal | undefined} signal
-	 * @returns {Promise<{ answer?: any, cause?: unknown } | null>} null: the connection holds a
-	 *   session. Throws when the peer does not hold the grant any more, and what the app's
+	 * @returns {Promise<{ answer?: any, cause?: unknown, retryAfterMs?: number } | null>} null: the
+	 *   connection holds a session. Throws when the peer does not hold the grant any more, and what the app's
 	 *   callback threw.
 	 */
 	async function tryOnce({ grant, connection, protocol, state, peerId }, signal) {
@@ -613,15 +634,15 @@ export function createSignIn({
 			state.pending?.grantId === grant.grantId && Date.now() - state.pending.at < PENDING_FRESH_MS;
 		/** A new first request, on a connection whose peer had proved the grant before. */
 		const again = async () => {
-			let outcome;
+			let asked;
 			try {
-				outcome = await ask(grant, connection, protocol, state, signal);
+				asked = await ask(grant, connection, protocol, state, signal);
 			} catch (cause) {
 				signal?.throwIfAborted();
 				return { cause };
 			}
-			if (outcome === 'proved') return null;
-			if (outcome === 'nothing') return {};
+			if (asked.outcome === 'proved') return null;
+			if (asked.outcome === 'nothing') return { retryAfterMs: asked.retryAfterMs };
 			// It held the grant a moment ago and does not now: revoked, or replaced.
 			state.proved.delete(grant.grantId);
 			if (state.session?.grantId === grant.grantId) state.session = null;
@@ -692,6 +713,7 @@ export function createSignIn({
 		return libp2p.getConnections().flatMap((c) =>
 			[...(states.get(c)?.values() ?? [])]
 				.filter((s) => s.session && s.session.endsAt > at && c.status === 'open')
+				.filter((s) => !dropped.has(s.session?.grantId))
 				.map((s) => ({
 					.../** @type {NonNullable<ConnectionState['session']>} */ (s.session),
 					peerId: c.remotePeer.toString(),
@@ -715,9 +737,18 @@ export function createSignIn({
 		expired,
 		pause,
 		sessions,
-		/** @param {import('@libp2p/interface').Connection} connection @param {string} extensionId */
-		proved: (connection, extensionId) =>
-			Boolean(states.get(connection)?.get(extensionId)?.proved.size),
+		/**
+		 * Whether the peer of a connection proved a grant that this consumer still holds: what it
+		 * proved under the secret of one that was replaced or dropped does not count (§5.3).
+		 *
+		 * @param {import('@libp2p/interface').Connection} connection @param {string} extensionId
+		 */
+		async proved(connection, extensionId) {
+			for (const grantId of states.get(connection)?.get(extensionId)?.proved ?? []) {
+				if (await held(grantId)) return true;
+			}
+			return false;
+		},
 		TRIES
 	};
 }

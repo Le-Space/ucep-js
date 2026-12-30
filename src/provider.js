@@ -55,12 +55,12 @@ const MAX_DONE_PER_PEER = 256;
 // Signing in (ucep-auth.md §2.1, §6.3, §6.4, §8).
 /** How long the GRANTED of a pairing is repeated to the request that was granted. */
 const REPEAT_MS = 2 * 60 * 1000;
-/** Failed sign-in requests a connection may make in a minute before it gets RATE_LIMITED. */
-const MAX_FAILED_SIGN_INS = 5;
-const FAILED_SIGN_INS_MS = 60 * 1000;
+/** Refused sign-in requests of a connection in a minute before it gets RATE_LIMITED. */
+const MAX_REFUSED_SIGN_INS = 5;
+const REFUSED_SIGN_INS_MS = 60 * 1000;
 /** Live sessions of one grant, and as many pending sign-ins. */
 const SESSIONS_PER_GRANT = 8;
-/** Sign-ins of one grant in a minute, counted once proofC has verified. */
+/** Sign-ins of one grant in a minute: only those answered with GRANTED count. */
 const SIGN_INS_PER_MINUTE = 30;
 /** An expired grant is removed after this long, so that its secret is not kept readable for good. */
 const EXPIRED_KEPT_MS = 30 * 24 * 3600 * 1000;
@@ -252,10 +252,10 @@ export function createProvider({
 	/** signInId → a sign-in whose first request was answered; oldest first */
 	/** @type {Map<string, { signInId: string, connectionId: string, grantId: string, nonceC: Uint8Array, nonceP: Uint8Array, expiresAt: number }>} */
 	const signIns = new Map();
-	/** When a connection's sign-in requests failed, before proofC. It goes with the connection. */
+	/** When a connection's sign-in requests were refused. It goes with the connection. */
 	/** @type {WeakMap<import('@libp2p/interface').Connection, number[]>} */
-	const signInFailures = new WeakMap();
-	/** grantId → when sign-ins passed proofC */
+	const signInRefusals = new WeakMap();
+	/** grantId → when sign-ins were granted */
 	/** @type {Map<string, number[]>} */
 	const signInTimes = new Map();
 	/**
@@ -999,9 +999,10 @@ export function createProvider({
 	});
 
 	/**
-	 * A sign-in request: the first of a sign-in, or the second. Both PeerIds come from the
-	 * connection, never from the message. Until proofC has verified, every failure gets the one
-	 * answer, SIGN_IN_FAILED, which does not tell which reason applied.
+	 * Answer a sign-in request within the limit of its connection: every refused one counts, before
+	 * proofC and after it, for a minute. The limit is looked at before anything else in the request,
+	 * leaves a pending sign-in as it is, and comes whatever grantId was sent: it tells nothing about
+	 * a grant. What it refuses itself does not count again, so it always ends.
 	 *
 	 * @param {any} req the SignInRequest
 	 * @param {import('@libp2p/interface').Connection} connection
@@ -1009,25 +1010,36 @@ export function createProvider({
 	async function answerSignIn(req, connection) {
 		// A provider that does not offer sign-in for the extension answers every request so.
 		if (!signIn) return signInDenied('SIGN_IN_FAILED');
-		const peer = connection.remotePeer.toString();
 		const at = now();
-		// This limit is the connection's and comes whatever grantId was sent: it tells nothing
-		// about a grant. One list per connection, which requests at the same time share.
-		let failures = signInFailures.get(connection);
-		if (!failures) signInFailures.set(connection, (failures = []));
-		const recentFailures = failures;
-		while (recentFailures.length && recentFailures[0] <= at - FAILED_SIGN_INS_MS) {
-			recentFailures.shift();
-		}
-		if (recentFailures.length >= MAX_FAILED_SIGN_INS) {
+		const refusals = (signInRefusals.get(connection) ?? []).filter(
+			(t) => t > at - REFUSED_SIGN_INS_MS
+		);
+		signInRefusals.set(connection, refusals);
+		if (refusals.length >= MAX_REFUSED_SIGN_INS) {
+			// Until fewer than that lie within the last minute.
+			const last = refusals[refusals.length - MAX_REFUSED_SIGN_INS];
 			return signInDenied('RATE_LIMITED', {
-				retryAfterMs: BigInt(recentFailures[0] + FAILED_SIGN_INS_MS - at)
+				retryAfterMs: BigInt(last + REFUSED_SIGN_INS_MS - at)
 			});
 		}
-		const failed = () => {
-			recentFailures.push(at);
-			return signInDenied('SIGN_IN_FAILED');
-		};
+		const answer = await takeSignIn(req, connection, at);
+		// The list of the connection as it is now: requests at the same time share it.
+		if (answer.signIn.status === 'DENIED') signInRefusals.get(connection)?.push(at);
+		return answer;
+	}
+
+	/**
+	 * A sign-in request: the first of a sign-in, or the second. Both PeerIds come from the
+	 * connection, never from the message. Until proofC has verified, every failure gets the one
+	 * answer, SIGN_IN_FAILED, which does not tell which reason applied.
+	 *
+	 * @param {any} req the SignInRequest
+	 * @param {import('@libp2p/interface').Connection} connection
+	 * @param {number} at ms
+	 */
+	async function takeSignIn(req, connection, at) {
+		const peer = connection.remotePeer.toString();
+		const failed = () => signInDenied('SIGN_IN_FAILED');
 
 		// The first request: the consumer asks, the provider proves the grant.
 		if (!req.signInId) {
@@ -1068,7 +1080,7 @@ export function createProvider({
 				nonceP
 			});
 			// Closed meanwhile: nobody comes back for it.
-			if (connection.status !== 'open') return signInDenied('SIGN_IN_FAILED');
+			if (connection.status !== 'open') return failed();
 			signIns.set(signInId, {
 				signInId,
 				connectionId: connection.id,
@@ -1114,10 +1126,16 @@ export function createProvider({
 			now: Math.floor(at / 1000),
 			allowRaw: allowRawStatement
 		});
-		if (outcome.code === 'SIGN_IN_FAILED') return failed();
-
-		// proofC has verified. From here on the provider says why it refuses, and limits count
-		// per grant: they slow sign-ins down and never refuse the grant altogether.
+		// Once proofC has verified the provider says why it refuses.
+		if (outcome.code === 'STATEMENT_REFUSED') {
+			return signInDenied('STATEMENT_REFUSED', { providerTime: BigInt(Math.floor(at / 1000)) });
+		}
+		if (outcome.code !== 'GRANTED') return signInDenied(outcome.code);
+		// Revoked or replaced while the proofs were checked: it opens nothing.
+		if (revoked.has(g.grantId) || connection.status !== 'open') return failed();
+		// The limit per grant is the last check, and only a sign-in that is granted counts: who does
+		// not open the grant can neither spend it nor learn of it. It slows sign-ins down and never
+		// refuses the grant altogether.
 		const recent = (signInTimes.get(g.grantId) ?? []).filter((t) => t > at - 60_000);
 		if (recent.length >= SIGN_INS_PER_MINUTE) {
 			signInTimes.set(g.grantId, recent);
@@ -1125,12 +1143,6 @@ export function createProvider({
 		}
 		recent.push(at);
 		signInTimes.set(g.grantId, recent);
-		if (outcome.code === 'STATEMENT_REFUSED') {
-			return signInDenied('STATEMENT_REFUSED', { providerTime: BigInt(Math.floor(at / 1000)) });
-		}
-		if (outcome.code !== 'GRANTED') return signInDenied(outcome.code);
-		// Revoked or replaced while the proofs were checked: it opens nothing.
-		if (revoked.has(g.grantId) || connection.status !== 'open') return failed();
 
 		// This connection now holds a session. It takes the place of the one it held, also one of
 		// another grant, and counts once toward the grant's limit.

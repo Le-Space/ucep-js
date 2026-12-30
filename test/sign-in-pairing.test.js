@@ -19,6 +19,7 @@ import {
 	appKey,
 	node,
 	passkey,
+	shortWaits,
 	until
 } from './helpers/sign-in.js';
 
@@ -351,7 +352,8 @@ describe('pairing again', () => {
 		return got;
 	}
 
-	test('a first answer that proves nothing gets nothing more: no DID, no statement, no command', async () => {
+	test('a first answer that proves nothing gets nothing more: no DID, no statement, no command', async (t) => {
+		const waits = shortWaits(t, (ms) => ms === 60_000);
 		const real = await serve({ signIn: true });
 		const { consumer } = await app();
 		const { uri } = await real.provider.createInvitation({ scopes: [READ] });
@@ -387,6 +389,8 @@ describe('pairing again', () => {
 			}
 			await providerNode.unhandle(PROTOCOL);
 		}
+		// Two commands, asked three times each: a peer that proved nothing is waited for a minute.
+		assert.equal(waits.length, 4);
 		assert.equal(key.prompts, before);
 		assert.equal((await consumer.grants()).length, 1);
 	});

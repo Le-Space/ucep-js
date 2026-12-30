@@ -321,15 +321,80 @@ describe('a provider that offers sign-in: sessions', () => {
 		assert.equal(answer.errorCode, 'RATE_LIMITED');
 	});
 
-	test('sign-ins of one grant are slowed down, after its proof only', async () => {
+	test('… what is refused after proofC counts too, and what the limit itself refuses does not', async () => {
+		const connection = await connect();
+		const stranger = await passkey();
+		const code = async (/** @type {any} */ options) =>
+			(await signInByHand(connection, grant, options)).errorCode;
+		assert.equal(await code({ by: stranger }), 'DID_MISMATCH');
+		s.clock.ahead = 10_000;
+		const old = { statement: await statementOf(key, me(), { flags: UP }) };
+		for (let i = 0; i < 4; i++) assert.equal(await code(old), 'STATEMENT_REFUSED');
+		// Until fewer than five lie within the last minute: that is when the first one is over.
+		for (let i = 0; i < 8; i++) {
+			const { answer } = await askSignIn(connection, grant, { consumerPeerId: me() });
+			assert.equal(answer.errorCode, 'RATE_LIMITED');
+			const ms = Number(answer.retryAfterMs);
+			assert.ok(ms > 45_000 && ms <= 50_000, String(ms));
+		}
+		s.clock.ahead = 61_000;
+		assert.equal((await signInByHand(connection, grant)).status, 'GRANTED');
+	});
+
+	test('… and it leaves a pending sign-in as it is', async () => {
+		const connection = await connect();
+		const wrong = { ...grant, secret: randomBytes(32) };
+		const refusedAsk = async () =>
+			(await askSignIn(connection, wrong, { consumerPeerId: me() })).answer.errorCode;
+		for (let i = 0; i < 4; i++) assert.equal(await refusedAsk(), 'SIGN_IN_FAILED');
+		const asked = await askSignIn(connection, grant, { consumerPeerId: me() });
+		assert.equal(asked.answer.status, 'PENDING');
+		assert.equal(await refusedAsk(), 'SIGN_IN_FAILED');
+		const statement = await statementOf(key, me());
+		const limited = await finishSignIn(connection, grant, asked, statement);
+		assert.equal(limited.answer.errorCode, 'RATE_LIMITED');
+		s.clock.ahead = 61_000;
+		const { answer } = await finishSignIn(connection, grant, asked, statement);
+		assert.equal(answer.status, 'GRANTED');
+	});
+
+	test('sign-ins of one grant are slowed down: thirty that were granted in a minute', async () => {
 		const connection = await connect();
 		const statement = await statementOf(key, me());
-		/** @type {any} */ let answer;
-		for (let i = 0; i < 31; i++) answer = await signInByHand(connection, grant, { statement });
+		for (let i = 0; i < 30; i++) {
+			const { status } = await signInByHand(connection, grant, { statement });
+			assert.equal(status, 'GRANTED', `sign-in ${i + 1}`);
+		}
+		const answer = await signInByHand(connection, grant, { statement });
 		assert.equal(answer.errorCode, 'RATE_LIMITED');
 		assert.ok(Number(answer.retryAfterMs) > 0 && Number(answer.retryAfterMs) <= 60_000);
 		// The session it had stays as it was.
 		assert.equal((await command(connection, 'status')).success, true);
+		// It is the last check: who does not open the grant does not learn of it.
+		const stranger = await passkey();
+		assert.equal(
+			(await signInByHand(connection, grant, { by: stranger })).errorCode,
+			'DID_MISMATCH'
+		);
+		// A refusal by it counts for the connection: with this one five.
+		for (let i = 0; i < 3; i++) await signInByHand(connection, grant, { statement });
+		const { answer: first } = await askSignIn(connection, grant, { consumerPeerId: me() });
+		assert.equal(first.errorCode, 'RATE_LIMITED');
+		s.clock.ahead = 61_000;
+		assert.equal((await signInByHand(connection, grant, { statement })).status, 'GRANTED');
+	});
+
+	test('… which a holder of the secret alone cannot spend', async () => {
+		const stranger = await passkey();
+		for (let i = 0; i < 8; i++) {
+			const connection = await connect();
+			for (let j = 0; j < 5; j++) {
+				const { errorCode } = await signInByHand(connection, grant, { by: stranger });
+				assert.equal(errorCode, 'DID_MISMATCH');
+			}
+			await connection.close();
+		}
+		assert.equal((await signInByHand(await connect(), grant)).status, 'GRANTED');
 	});
 
 	test('one session per connection: another grant takes its place, a sign-in that fails does not', async () => {

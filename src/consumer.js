@@ -460,7 +460,7 @@ export function createConsumer({
 			await catalogue.set(key(peer, protocol), {
 				...entry,
 				manifest,
-				manifestProved: Boolean(connection && signing.proved(connection, entry.extensionId)),
+				manifestProved: connection ? await signing.proved(connection, entry.extensionId) : false,
 				lastSeen: now()
 			});
 			changed();
