@@ -187,6 +187,9 @@ export function createSignIn({
 		return run;
 	}
 
+	/** @param {number} attempt @param {number} least ms */
+	const pauseLength = (attempt, least) => Math.max(pauseMs * 2 ** attempt, least);
+
 	/**
 	 * The pause before a sign-in is started again: each next one is twice as long, and never shorter
 	 * than the `retryAfterMs` the provider gave. It ends with the signal.
@@ -197,7 +200,7 @@ export function createSignIn({
 		signal?.throwIfAborted();
 		/** @type {any} */ let timer;
 		const over = new Promise((resolve) => {
-			timer = setTimeout(resolve, Math.max(pauseMs * 2 ** attempt, least));
+			timer = setTimeout(resolve, pauseLength(attempt, least));
 		});
 		await until(over, signal).finally(() => clearTimeout(timer));
 	}
@@ -441,22 +444,35 @@ export function createSignIn({
 	}
 
 	/**
-	 * A connection to one address of a grant on which its provider proved itself.
+	 * The tries at one address of a grant: whether its provider proves itself there. As long as
+	 * nothing was proved, each next one comes after a pause. The pauses add up to `MAX_WAIT_MS` at
+	 * most, and one that would go beyond that is not begun (§6.3).
 	 *
 	 * @param {StoredSignInGrant} grant
 	 * @param {{ peerId: string, addrs: string[] }} address
-	 * @param {{ version?: string, signal?: AbortSignal, quick?: boolean }} options `quick`: there
-	 *   are other addresses to try, so this one gets less time
-	 * @returns {Promise<At>}
+	 * @param {{ version?: string, signal?: AbortSignal, quick?: boolean, waited?: Map<string, number> }} options
+	 *   `quick`: there are other addresses to try, so this one gets less time; `waited`: how long this
+	 *   call has waited, by `<grantId>|<peerId>`
+	 * @returns {() => Promise<At | null>} the next try. Null: nothing was proved, and it is worth
+	 *   another one. Throws when the tries here are over.
 	 */
-	async function reachAt(grant, { peerId, addrs }, { version, signal, quick = false }) {
-		const protocol = await protocolAt(peerId, addrs, grant.extensionId, version);
-		/** @type {unknown} */
-		let last;
+	function triesAt(
+		grant,
+		{ peerId, addrs },
+		{ version, signal, quick = false, waited = new Map() }
+	) {
+		const here = `${grant.grantId}|${peerId}`;
+		const spent = () => waited.get(here) ?? 0;
+		/** @type {string | undefined} */ let protocol;
+		let tries = 0;
 		let least = 0;
-		for (let attempt = 0; attempt < TRIES; attempt++) {
-			if (attempt) await pause(attempt - 1, signal, least);
-			least = 0;
+		return async () => {
+			protocol ??= await protocolAt(peerId, addrs, grant.extensionId, version);
+			if (tries) {
+				waited.set(here, spent() + pauseLength(tries - 1, least));
+				await pause(tries - 1, signal, least);
+			}
+			tries++;
 			const limit = AbortSignal.timeout(quick ? TIMEOUTS.online : TIMEOUTS.answer);
 			const connection = await connect(
 				peerId,
@@ -468,39 +484,62 @@ export function createSignIn({
 			const state = stateOf(connection, grant.extensionId);
 			const at = { grant, peerId, protocol, connection, state };
 			if (state.proved.has(grant.grantId)) return at;
-			/** @type {Awaited<ReturnType<typeof ask>>} */
-			let answer;
+			/** @type {unknown} */ let cause;
+			least = 0;
 			try {
-				answer = await inTurn(state, async () =>
+				const { outcome, retryAfterMs = 0 } = await inTurn(state, async () =>
 					state.proved.has(grant.grantId)
-						? { outcome: 'proved' }
-						: ask(grant, connection, protocol, state, signal)
+						? { outcome: /** @type {const} */ ('proved'), retryAfterMs: 0 }
+						: ask(grant, connection, at.protocol, state, signal)
 				);
+				if (outcome === 'proved') return at;
+				if (outcome === 'refused') tries = TRIES;
+				least = retryAfterMs;
 			} catch (error) {
 				signal?.throwIfAborted();
-				last = error;
-				continue;
+				cause = error;
 			}
-			if (answer.outcome === 'proved') return at;
-			if (answer.outcome === 'refused') break;
-			last = undefined;
-			least = answer.retryAfterMs ?? 0;
+			if (tries >= TRIES || spent() + pauseLength(tries - 1, least) > MAX_WAIT_MS) {
+				throw notProved(grant, peerId, cause);
+			}
+			return null;
+		};
+	}
+
+	/**
+	 * A connection to one address of a grant on which its provider proved itself.
+	 *
+	 * @param {StoredSignInGrant} grant
+	 * @param {{ peerId: string, addrs: string[] }} address
+	 * @param {{ version?: string, signal?: AbortSignal }} options
+	 * @returns {Promise<At>}
+	 */
+	async function reachAt(grant, address, options) {
+		const next = triesAt(grant, address, options);
+		for (;;) {
+			const at = await next();
+			if (at) return at;
 		}
-		throw notProved(grant, peerId, last);
 	}
 
 	/**
 	 * A connection to the provider of a grant this consumer holds for an address, on which the
-	 * provider proved itself. All addresses of the grant are tried, the asked one first, and then
-	 * an older grant for the same address, if there is one.
+	 * provider proved itself. All addresses of the grant are tried, the asked one first, before the
+	 * consumer waits at one: a peer that proved nothing must not hold up what another address can
+	 * serve. Then an older grant for the same address, if there is one.
 	 *
 	 * @param {string} peerId
 	 * @param {string} extensionId
-	 * @param {{ grantId?: string, version?: string, signal?: AbortSignal, refusals?: Map<string, unknown> }} options
-	 *   `refusals`: what this call was already refused, by `<grantId>|<peerId>`; not asked again
+	 * @param {{ grantId?: string, version?: string, signal?: AbortSignal, refusals?: Map<string, unknown>, waited?: Map<string, number> }} options
+	 *   by `<grantId>|<peerId>`, `refusals`: what this call was already refused, not asked again;
+	 *   `waited`: how long it has waited there
 	 * @returns {Promise<At>}
 	 */
-	async function reach(peerId, extensionId, { grantId, version, signal, refusals = new Map() }) {
+	async function reach(
+		peerId,
+		extensionId,
+		{ grantId, version, signal, refusals = new Map(), waited = new Map() }
+	) {
 		const tried = new Set();
 		/** @type {unknown} */ let refused;
 		/** @type {unknown} */ let unreachable;
@@ -516,12 +555,18 @@ export function createSignIn({
 				...grant.addresses.filter((a) => a.peerId === peerId),
 				...grant.addresses.filter((a) => a.peerId !== peerId)
 			];
-			for (const address of order) {
-				const refusal = refusals.get(`${grant.grantId}|${address.peerId}`);
+			const quick = order.length > 1;
+			const visits = order.map((address) => ({
+				address,
+				next: triesAt(grant, address, { version, signal, quick, waited })
+			}));
+			/** @param {typeof visits[number]} visit @returns {Promise<At | null | undefined>} undefined: over */
+			const go = async ({ address, next }) => {
 				try {
+					const refusal = refusals.get(`${grant.grantId}|${address.peerId}`);
 					if (refusal) throw refusal;
-					const at = await reachAt(grant, address, { version, signal, quick: order.length > 1 });
-					await noteProved(grant.grantId, at.connection);
+					const at = await next();
+					if (at) await noteProved(grant.grantId, at.connection);
 					return at;
 				} catch (error) {
 					signal?.throwIfAborted();
@@ -529,6 +574,17 @@ export function createSignIn({
 					else unreachable ??= error;
 					await noteFailed(grant.grantId, address.peerId);
 				}
+			};
+			const waiting = [];
+			for (const visit of visits) {
+				const at = await go(visit);
+				if (at) return at;
+				if (at === null) waiting.push(visit);
+			}
+			for (const visit of waiting) {
+				/** @type {Awaited<ReturnType<typeof go>>} */ let at = null;
+				while (at === null) at = await go(visit);
+				if (at) return at;
 			}
 		}
 		throw (

@@ -599,12 +599,13 @@ describe('pairing again', () => {
 	}
 
 	test('a first answer that proves nothing gets nothing more: no DID, no statement, no command', async (t) => {
-		const waits = shortWaits(t, (ms) => ms === 60_000);
+		const waits = shortWaits(t, (ms) => ms === 60_000 || ms === 25_000 || ms === 35_000);
 		const real = await serve({ signIn: true });
 		const { consumer } = await app();
 		const { uri } = await real.provider.createInvitation({ scopes: [READ] });
 		await consumer.pairWithInvitation(uri);
 		await real.provider.stop();
+		const limit = { status: 'DENIED', errorCode: 'RATE_LIMITED' };
 		const pending = { status: 'PENDING', signInId: 'made-up', nonce: randomBytes(32) };
 		/** @type {[string, any, number][]} the answer, and how often it is worth asking */
 		const answers = [
@@ -614,7 +615,9 @@ describe('pairing again', () => {
 			['its one failure answer', { status: 'DENIED', errorCode: 'SIGN_IN_FAILED' }, 1],
 			['GRANTED', { status: 'GRANTED', scopes: [READ] }, 3],
 			['an expiry', { status: 'DENIED', errorCode: 'GRANT_EXPIRED' }, 3],
-			['a limit', { status: 'DENIED', errorCode: 'RATE_LIMITED', retryAfterMs: 9_000_000n }, 3],
+			['a limit without an end', { ...limit, retryAfterMs: 9_000_000n }, 2],
+			['a limit that ends too late twice', { ...limit, retryAfterMs: 35_000n }, 2],
+			['a limit', { ...limit, retryAfterMs: 25_000n }, 3],
 			['a reset', null, 3]
 		];
 		const before = key.prompts;
@@ -635,10 +638,48 @@ describe('pairing again', () => {
 			}
 			await providerNode.unhandle(PROTOCOL);
 		}
-		// Two commands, asked three times each: a peer that proved nothing is waited for a minute.
-		assert.equal(waits.length, 4);
+		// Two commands each: a peer that proved nothing is waited for a minute in all, and a wait
+		// that would go beyond it is not begun.
+		assert.deepEqual(waits, [
+			...[60_000, 60_000],
+			...[35_000, 35_000],
+			...[25_000, 25_000, 25_000, 25_000]
+		]);
 		assert.equal(key.prompts, before);
 		assert.equal((await consumer.grants()).length, 1);
+	});
+
+	test('the other addresses of a grant come before a wait at one that proved nothing', async (t) => {
+		const { provider } = await serve({ signIn: true });
+		const { consumer, store } = await app();
+		const { uri } = await provider.createInvitation({ scopes: [READ] });
+		const { grantId } = await consumer.pairWithInvitation(uri);
+		const elsewhere = await node('elsewhere');
+		t.after(() => elsewhere.stop());
+		const other = elsewhere.peerId.toString();
+		const got = await scripted(elsewhere, (req) =>
+			req.manifest
+				? manifestAnswer({ signIn: true })
+				: { signIn: { status: 'DENIED', errorCode: 'RATE_LIMITED', retryAfterMs: 29_500n } }
+		);
+		const at = await store.grants.get(`sign-in-at|${grantId}`);
+		const addrs = [elsewhere.getMultiaddrs()[0].toString()];
+		await store.grants.set(`sign-in-at|${grantId}`, {
+			...at,
+			addresses: [{ peerId: other, addrs, provedAt: Date.now(), failingSince: 0 }, ...at.addresses]
+		});
+		// Not 30 seconds: that is how long libp2p gives its own dials and streams.
+		const waits = shortWaits(t, (ms) => ms === 29_500);
+		const asked = () => got.filter(({ kind }) => kind === 'signIn').length;
+		assert.deepEqual(await consumer.call(other, 'invoice', 'status'), { state: 'created' });
+		assert.equal(asked(), 1);
+		assert.deepEqual(waits, []);
+
+		// With the other one gone it is waited for, a minute in all.
+		await providerNode.stop();
+		await assert.rejects(consumer.call(other, 'invoice', 'status'), refusal('SIGN_IN_FAILED'));
+		assert.equal(asked(), 4);
+		assert.deepEqual(waits, [29_500, 29_500]);
 	});
 
 	test('a peer that grants without proving the old secret back does not end the old record', async () => {

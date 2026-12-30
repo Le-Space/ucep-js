@@ -650,9 +650,17 @@ export function createConsumer({
 	async function withProvider(peer, extensionId, { grantId, version, signal }, run) {
 		/** @type {Map<string, unknown>} */
 		const refusals = new Map();
+		/** @type {Map<string, number>} */
+		const waited = new Map();
 		for (let attempt = 0; ; attempt++) {
 			const last = attempt + 1 >= signing.TRIES;
-			const at = await signing.reach(peer, extensionId, { grantId, version, signal, refusals });
+			const at = await signing.reach(peer, extensionId, {
+				grantId,
+				version,
+				signal,
+				refusals,
+				waited
+			});
 			try {
 				const result = await run(at, last);
 				if (result !== AGAIN) return /** @type {T} */ (result);
