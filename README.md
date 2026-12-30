@@ -48,6 +48,10 @@ provider.events.addEventListener('pairing:pending', ({ detail }) => {
 await provider.approve(id, { code: typedByHuman });
 ```
 
+**What is granted is what the human was shown.** While a pairing waits, only a repeat of its request is answered: the same PeerId, and every field equal but `timestamp`. Another request with the invitation gets `INVITATION_USED` and changes nothing. In-band it ends the pairing, with `COMMITMENT_MISMATCH`.
+
+**A window allows ten.** At most 10 in-band pairings are started per `openPairingWindow()`, whatever becomes of them. After that a consumer gets `RATE_LIMITED` until the window is opened anew. So open it for an action of the human only, never on a timer or after a pairing that failed.
+
 **A required DID.** An extension whose document requires a bound DID (ucep-auth.md §9) passes `requireDid: true`: a pairing that binds none is refused with `DID_REQUIRED`, after the proof and before the DID's signature is checked, in both modes.
 
 **Saying more than the code.** A handler throws `new UcepError(code, message, { data })`, for example `new UcepError('INVALID_ARGUMENTS', 'ref: unknown-card', { data: { field: 'ref', reason: 'unknown-card' } })`. The consumer's `call` rejects with a `UcepError` whose `data` is the JSON as sent. Data that cannot be written as JSON, or would not fit the answer, is dropped and the code still arrives. A failed answer is never kept for idempotency, so the same `requestId` runs again.
@@ -105,11 +109,12 @@ const provider = createProvider({ libp2p, manifest, commands, signIn: true, stor
 ```
 
 - Commands with a scope run only on a connection that signed in, under the grant of that sign-in. Public commands and the manifest are answered for every peer, as before.
-- Every pairing binds a DID that can sign in. A pairing without one gets `DID_REQUIRED`, and so does one whose DID proof is `RAW`. Pass `allowRawStatement: true` only where the extension's document says that a statement may be `RAW` (ucep-auth.md §6.2).
+- Every pairing binds a DID that can sign in. A pairing without one gets `DID_REQUIRED`. So does one whose DID proof comes from a passkey that did not verify its user (no UV flag), or is `RAW`. Pass `allowRawStatement: true` only where the extension's document says that a statement may be `RAW` (ucep-auth.md §6.2).
 - A consumer that cannot sign in gets `PAIRING_DISABLED`, with a sentence to show.
 - **Turning it on ends the grants there are.** They have no secret, so `start()` revokes them (`grant:revoked`), and each consumer pairs once more. There is no way back: without `signIn` a grant with a secret opens nothing.
-- `approve(id, { code })` makes the grant at once and returns it. It throws `REPLACE_REFUSED` when the grant that the pairing names is not there any more, and `INVITATION_EXPIRED` after the invitation's end. When the other app has not asked for two minutes, it returns nothing, and the grant is made when that app asks again.
-- What is approved is what `pairing:pending` showed. A later request with another DID, other scopes, another label or another grant to replace is refused, and an invitation that was declined stays so.
+- **Open invitations end as well**, when sign-in is turned on and when it is turned off: make new ones after `start()`. A restart that changes nothing about it leaves them as they are.
+- `approve(id, { code })` makes the grant at once and returns it. It throws `REPLACE_REFUSED` when the grant that the pairing names is not there any more, and `INVITATION_EXPIRED` after the invitation's end. When the other app has not asked for two minutes, or this provider was started again meanwhile, it returns nothing, and the grant is made when that app asks again within two minutes.
+- The answer of a pairing that was decided, also `PAIRING_DENIED` and `REPLACE_REFUSED`, is repeated to its own request for two minutes from the decision, so an answer that was lost on the way is not lost.
 - `pairing:pending` carries `replaces`: the `grantId` whose place the new grant takes, or `''`. The dialog says which grant that is, and that the app can come back from its user's other devices without a new pairing.
 - `sessions()` lists the connections that are signed in, `grants()` shows `lastSignInAt`, and there are the events `session:opened`, `session:closed` and `grant:replaced`. `revoke(grantId)` ends a grant's sessions at once.
 - One grant has at most 8 sessions (`sessionsPerGrant`); the one unused for the longest time goes, and its consumer signs in again when it needs it.
@@ -121,9 +126,10 @@ const consumer = createConsumer({
 	libp2p,
 	label: 'Belege, Laptop',
 	did,
-	// The binding of a pairing: an assertion with the hash as its challenge.
-	signDid: (hash) => assertion(hash, { userVerification: 'preferred' }),
-	// The statement of the day: the authenticator MUST verify its user.
+	// Both are an assertion with the hash as its challenge, and the authenticator MUST verify its user.
+	// The binding of a pairing:
+	signDid: (hash) => assertion(hash, { userVerification: 'required' }),
+	// The statement of the day:
 	signStatement: (hash, { peerId, expiresAt }) => assertion(hash, { userVerification: 'required' }),
 	store: { grants, catalogue, statements }
 });
@@ -137,7 +143,10 @@ await consumer.call(peerId, 'invoice', 'create-eigenbeleg', { reason: '…' }); 
 - `prepareSignIn()` makes the statement at a moment the app chooses, for example on a click, as some browsers want one before a passkey prompt. `signInReady()` tells whether there is one, without asking. `forgetStatement()` drops it.
 - **Nothing is sent to a peer that does not prove the grant**: no command, also not a public one and whatever its manifest says, no DID and no statement. Then `call` fails with `SIGN_IN_FAILED` and `error.signIn.proved === false`. The grant may have been revoked, or another peer may answer there; the consumer cannot tell which. Say so to the user, and start no pairing by yourself.
 - **The provider moved.** `addGrantAddress(grantId, link)` tries this one grant at a new address and keeps it beside the old ones, without a new pairing. `call` tries all of them, so an app that still passes the old PeerId reaches the new one. The event `grant:address` says when a grant was proved at a PeerId for the first time; tell the user. An address where the grant could not be proved for 30 days is dropped, unless it is the only one, and `removeGrantAddress` drops one at once. The grant remembers such a PeerId: a call to it goes to the addresses that are left, never to whoever answers there.
-- **Pairing again** takes the place of the grant this consumer holds for that provider, when there is exactly one. The provider's human confirms it. The result has `replaced`, or `keptBeside` when the provider did not take the old grant over: then both stand, and the user should hear that this is another pairing. Choose with `replace: grantId`, or name none with `replace: false`. A grant chosen by its id is replaced or the pairing fails (`REPLACE_REFUSED`) at a provider that does not offer sign-in.
+- **Pairing again** takes the place of the grant this consumer holds for that provider, when there is exactly one. The provider's human confirms it. The result has `replaced`, or `keptBeside` when the provider granted without proving the old grant back: then both stand, and the user should hear that this is another pairing. Choose with `replace: grantId`, or name none with `replace: false`.
+- **When the old grant cannot be replaced**, the pairing fails with `REPLACE_REFUSED`, also when the app named none itself: the provider does not hold that grant any more. The library starts no other pairing by itself. Offer the user to pair without it (`replace: false`), and say that the old pairing is not taken over. An invitation refused at once can be used again; one refused when the human approved is used up. A grant chosen by its id is also refused at a provider that does not offer sign-in.
+- **When a secret may have been copied**, pair again with a new invitation and `pairWithInvitation(text, { replace: grantId, copied: true })`. The new grant keeps the invitation's PeerId alone. Nothing is sent to the old grant's other addresses any more, as one of them may be the copier's; `addGrantAddress` adds the provider's other devices again.
+- **A sign-in waits when the provider asks it to**, up to 60 seconds at a time, and starts again a few times. Pass `signal` to a call that must not take that long.
 - **Two grants at one provider** share a connection, and a connection has one session. Pass `grantId` to say which one a call is for. The library signs in anew at each change, and the provider limits how often, so do not alternate between them call by call.
 - `forgetGrant(grantId)` drops a grant on this side only.
 
@@ -146,7 +155,7 @@ What went wrong around a sign-in is in `error.signIn`:
 | `error.code` | What the app does |
 |---|---|
 | `SIGN_IN_FAILED`, `proved: false` | "The app at this address did not prove the pairing." Offer a new link, or to remove the integration. |
-| `SIGN_IN_FAILED`, `RATE_LIMITED`, `proved: true` | Try again later (`retryAfterMs`). |
+| `SIGN_IN_FAILED`, `RATE_LIMITED`, `proved: true` | The library has waited and tried a few times. Try again later (`retryAfterMs`, at most 60 000). |
 | `STATEMENT_REFUSED` | Show `providerTime` beside `ownTime` when they differ. Never sign for the provider's time. |
 | `DID_MISMATCH` | This grant belongs to another DID than the one the app signs with now. |
 | `GRANT_EXPIRED` | Pair again only when `ownRecordExpired` is true. Otherwise tell the user what the provider said. |
@@ -170,7 +179,7 @@ What went wrong around a sign-in is in `error.signIn`:
 
 **A consumer app** that does nothing keeps working at every provider that does not offer sign-in, with its grants and its stores as they are. To be ready for one that does:
 
-1. Pass `signStatement` beside `did` and `signDid`. `consumer.canSignIn` tells whether all three are there.
+1. Pass `signStatement` beside `did` and `signDid`. `consumer.canSignIn` tells whether all three are there. Ask the passkey with `userVerification: 'required'` in both; a pairing whose proof lacks it gets `DID_REQUIRED`.
 2. Keep `store.grants` encrypted: it holds secrets from the first pairing with such a provider on. Its keys for these grants start with `sign-in|` and `sign-in-at|`.
 3. Handle the codes of the table above. In a list of grants, `signIn: true` marks the new kind; those have `did` and `addresses`.
 4. When the provider begins to offer sign-in, `call` fails with `PAIRING_REQUIRED`, and the user pairs once more. The new grant takes nothing over from the old one, so finish what is open under it before.
@@ -187,7 +196,8 @@ Grants and the catalogue live in memory by default; pass `store` with your own k
 npm test
 ```
 
-- the spec's test vectors (invitation URI, transcripts, proofs, codes, DID signatures; statements, sign-ins and replacements, on both sides);
+- the spec's test vectors (invitation URI, transcripts, proofs, codes, DID signatures; statements, sign-ins and replacements, on both sides; the commitment and the DID proof of a pairing);
+- the rules of a pairing, with and without sign-in, met by a hand-made client: what is committed to, ten pairings a window, which request is a repeat, how long an answer is repeated, a provider that begins or stops to offer sign-in;
 - signing in, at a provider met by a hand-made client: wrong secret, wrong DID, statements that must be refused, replayed messages, sessions that end with their connection, statement, grant or limit, unpairing, a lost answer of a pairing;
 - signing in with the library on both sides: one prompt a day over many connections, a new PeerId, a provider that moved, a peer at its address that does not hold the grant, pairing again, and all of it through a circuit relay;
 - the change-over: the published 0.2.0-draft.9 as an older consumer and as an older provider;
