@@ -38,11 +38,24 @@ import {
 
 const CHECK_INTERVAL_MS = 60_000;
 /**
- * How often a new connection is tried to a peer reached only through a relay:
- * the try may come back direct (WebRTC), which a relayed one never is, but
- * libp2p opens a new relayed connection for every dial otherwise.
+ * How often a direct connection is tried to a peer reached only through a
+ * relay. The try runs beside the calls: none waits for it.
  */
 const UPGRADE_INTERVAL_MS = 60_000;
+
+/**
+ * What dialling an address gives: a `relayed` connection, a direct one
+ * `arranged` through a relay (WebRTC), or a `direct` one.
+ *
+ * @param {import('@multiformats/multiaddr').Multiaddr} address
+ * @returns {'relayed' | 'arranged' | 'direct'}
+ */
+function wayOf(address) {
+	const names = address.getComponents().map((c) => c.name);
+	const relay = names.lastIndexOf('p2p-circuit');
+	if (relay < 0) return 'direct';
+	return names.slice(relay + 1).some((name) => name !== 'p2p') ? 'arranged' : 'relayed';
+}
 
 /**
  * What a failed command's `data` says besides the code: the JSON as sent, or nothing when there
@@ -110,8 +123,10 @@ export function createConsumer({
 	const catalogue = store.catalogue ?? memoryStore();
 	/** @type {Map<string, number>} last online check per peer */
 	const checked = new Map();
-	/** @type {Map<string, number>} when a new connection was last tried, per peer */
+	/** @type {Map<string, number>} when a direct connection was last tried, per peer */
 	const upgradeTried = new Map();
+	/** @type {Map<string, { stop: () => void, over: Promise<void> }>} the tries that run now, per peer */
+	const upgrades = new Map();
 	const events = new EventTarget();
 	const changed = () => events.dispatchEvent(new CustomEvent('catalogue:change'));
 	const key = (/** @type {string} */ peer, /** @type {string} */ protocol) => `${peer}|${protocol}`;
@@ -144,29 +159,113 @@ export function createConsumer({
 	}
 
 	/**
-	 * An open connection to reuse, or null to dial.
-	 *
-	 * A direct connection is always reused. A relayed (limited) one is too,
-	 * except at most once a minute per peer, when libp2p is left to dial: that
-	 * dial may come back direct. Without this, libp2p opens a new relayed
-	 * connection for every call while the only one is limited, and the
-	 * provider refuses them once more than five a second arrive from the
-	 * relay's address (libp2p's inbound threshold).
+	 * The addresses to reach a peer at: the given ones, else what the peer
+	 * store knows. Each names the peer, so that libp2p accepts no other there.
 	 *
 	 * @param {import('@libp2p/interface').PeerId} id
-	 * @returns {import('@libp2p/interface').Connection | null}
+	 * @param {string[]} given
 	 */
-	function reusable(id) {
-		const open = libp2p.getConnections(id).filter((c) => c.status === 'open');
-		const direct = open.find((c) => c.limits == null);
-		if (direct) return direct;
-		if (!open.length) return null;
+	async function addressesOf(id, given) {
+		const addresses = given.length
+			? given.map((a) => multiaddr(a))
+			: ((await libp2p.peerStore.get(id).catch(() => null))?.addresses ?? []).map(
+					(a) => a.multiaddr
+				);
+		return addresses.map((a) =>
+			a.getComponents().at(-1)?.name === 'p2p' ? a : a.encapsulate(`/p2p/${id}`)
+		);
+	}
+
+	/**
+	 * Try for a direct connection to a peer reached through a relay, beside
+	 * whatever is going on: at most once a minute, and nobody waits for it. Once
+	 * it is open, `openConnection` prefers it.
+	 *
+	 * @param {import('@libp2p/interface').PeerId} id
+	 * @param {string[]} given
+	 */
+	function tryDirect(id, given) {
 		const peer = id.toString();
-		if (now() - (upgradeTried.get(peer) ?? 0) >= UPGRADE_INTERVAL_MS) {
+		if (upgrades.has(peer)) return;
+		if (now() - (upgradeTried.get(peer) ?? 0) < UPGRADE_INTERVAL_MS) return;
+		const tried = new AbortController();
+		const timer = setTimeout(() => tried.abort(), TIMEOUTS.online);
+		const over = (async () => {
+			const known = await addressesOf(id, []);
+			if (given.length) known.push(...(await addressesOf(id, given)));
+			const ways = known.filter((a) => wayOf(a) !== 'relayed');
+			// Before identify has told them there may be none: the next call tries.
+			if (!ways.length || tried.signal.aborted) return;
 			upgradeTried.set(peer, now());
-			return null;
+			await libp2p.dial(ways, { signal: tried.signal });
+		})()
+			.catch(() => {})
+			.finally(() => {
+				clearTimeout(timer);
+				upgrades.delete(peer);
+			});
+		upgrades.set(peer, { stop: () => tried.abort(), over });
+	}
+
+	/**
+	 * The open connection to a peer, or null. While it is a relayed one, a
+	 * direct one is tried beside it.
+	 *
+	 * Without reusing it, libp2p opens a new relayed connection for every call
+	 * while the only one is limited, and the provider refuses them once more
+	 * than five a second arrive from the relay's address (libp2p's inbound
+	 * threshold).
+	 *
+	 * @param {import('@libp2p/interface').PeerId} id
+	 * @param {string[]} given
+	 */
+	function reuse(id, given) {
+		const open = openConnection(id);
+		if (open?.limits != null) tryDirect(id, given);
+		return open;
+	}
+
+	/**
+	 * A new connection to a peer, over the way that is there soonest: WebRTC
+	 * addresses come after all others. libp2p sorts them before the relayed
+	 * ones and gives each six seconds, longer than a call may take when the
+	 * two browsers cannot reach each other.
+	 *
+	 * @param {import('@libp2p/interface').PeerId} id
+	 * @param {string[]} given
+	 * @param {AbortSignal} signal
+	 * @param {import('@libp2p/interface').Connection | null} [failed] an open one that opened no stream
+	 */
+	async function connect(id, given, signal, failed = null) {
+		const ways = await addressesOf(id, given);
+		const soon = ways.filter((a) => wayOf(a) !== 'arranged');
+		const later = ways.filter((a) => wayOf(a) === 'arranged');
+		// libp2p has one dial per peer: this one would join a direct try that
+		// still runs, and wait for it.
+		const running = upgrades.get(id.toString());
+		running?.stop();
+		await running?.over;
+		const already = openConnection(id);
+		if (already && already !== failed) return already;
+		try {
+			if (soon.length && later.length) {
+				try {
+					return await libp2p.dial(soon, { signal });
+				} catch (error) {
+					if (signal.aborted) throw error;
+					return await libp2p.dial(later, { signal });
+				}
+			}
+			return await libp2p.dial(given.length ? ways : id, { signal });
+		} catch (error) {
+			// libp2p refuses a second connection to the relayed address one is
+			// already open to (WebRTC was arranged over it): that one serves.
+			const open = openConnection(id);
+			if (!open) throw error;
+			return open;
+		} finally {
+			reuse(id, given);
 		}
-		return open[0];
 	}
 
 	/**
@@ -191,23 +290,20 @@ export function createConsumer({
 			});
 		}
 		const s = signal ?? AbortSignal.timeout(TIMEOUTS.answer);
-		const target = addrs.length ? addrs.map((a) => multiaddr(a)) : id;
-		const existing = reusable(id);
-		const stream =
-			(existing &&
-				(await existing
-					.newStream(protocol, { runOnLimitedConnection: true, signal: s })
-					.catch(() => null))) ||
-			(await libp2p
-				.dialProtocol(target, protocol, { runOnLimitedConnection: true, signal: s })
-				.catch(async (/** @type {unknown} */ error) => {
-					// The dial that might have come back direct did not (a WebRTC
-					// upgrade that stalled, then libp2p refusing a second connection
-					// to the same relayed address): the one that is open carries it.
-					const open = s.aborted ? null : openConnection(id);
-					if (!open) throw error;
-					return open.newStream(protocol, { runOnLimitedConnection: true, signal: s });
-				}));
+		const options = { runOnLimitedConnection: true, signal: s };
+		const reused = reuse(id, addrs);
+		let connection = reused ?? (await connect(id, addrs, s));
+		if (size > LIMITS.request && isLimited(connection)) {
+			// More than this connection carries: the one request that waits for
+			// the direct try. Nothing has been sent yet.
+			await upgrades.get(id.toString())?.over;
+			connection = openConnection(id) ?? connection;
+		}
+		const stream = await connection.newStream(protocol, options).catch(async (error) => {
+			if (connection !== reused || s.aborted) throw error;
+			// It only looked open.
+			return (await connect(id, addrs, s, reused)).newStream(protocol, options);
+		});
 		// On a limited connection the stated limits do not hold: 64 KiB both ways.
 		const via = libp2p.getConnections(id).find((c) => c.streams?.includes(stream));
 		if (size > LIMITS.request && isLimited(via)) {
@@ -405,21 +501,7 @@ export function createConsumer({
 		libp2p.addEventListener('peer:identify', listener);
 		try {
 			const connection =
-				reusable(id) ??
-				(await libp2p
-					.dial(addrs.length ? addrs.map((a) => multiaddr(a)) : id, {
-						signal: AbortSignal.timeout(TIMEOUTS.online)
-					})
-					.catch((/** @type {unknown} */ error) => {
-						// An invitation names the provider's WebRTC address through
-						// the relay beside the relayed one. When WebRTC does not come
-						// up, libp2p goes on to the relayed address – and refuses it,
-						// since the relayed connection WebRTC was signalled over is
-						// already open to it. That one serves.
-						const open = openConnection(id);
-						if (!open) throw error;
-						return open;
-					}));
+				reuse(id, addrs) ?? (await connect(id, addrs, AbortSignal.timeout(TIMEOUTS.online)));
 			// What the peer store knows counts only once it names an extension:
 			// libp2p records `/ipfs/id/1.0.0` as soon as it opens the identify
 			// stream, long before identify has answered. Over a relay with real
@@ -459,6 +541,7 @@ export function createConsumer({
 			libp2p.removeEventListener('peer:identify', onIdentify);
 			libp2p.removeEventListener('peer:update', onUpdate);
 			libp2p.removeEventListener('peer:disconnect', onDisconnect);
+			for (const { stop } of upgrades.values()) stop();
 		},
 
 		/** @returns {Promise<CatalogueEntry[]>} */

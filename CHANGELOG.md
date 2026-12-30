@@ -4,6 +4,10 @@ Earlier versions: see the release pull requests (`release: 0.2.0-draft.N`) and t
 
 ## Unreleased
 
+- **A call no longer waits for a direct connection.** Once a minute, a call to a provider reached through a relay used to wait while libp2p tried its WebRTC addresses, six seconds each, although the relayed connection was open; between two browsers that cannot connect directly, a search stood still or failed. The call now goes over the open connection, and the direct one is tried beside it. With no connection open, the relayed address is dialled before the WebRTC ones.
+  - A request over 64 KiB on a limited connection still waits for the direct try, up to 15 seconds.
+  - An answer over 64 KiB on a limited connection fails with `TOO_LARGE`, as before; new is that this can happen while the direct connection is still coming up, where the call used to wait for it. Relays that grant `RELAY_BUDGET` (32 MiB) or more per connection are not affected.
+
 ## 0.2.0-draft.9 (2026-12-18)
 
 - **A P-256 `did:key` in either spelling** (#19).
