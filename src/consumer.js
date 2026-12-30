@@ -417,8 +417,9 @@ export function createConsumer({
 			};
 			await catalogue.set(key(peer, protocol), entry);
 			any = true;
-			// The manifest describes; it never instructs (§4).
-			fetchManifest(peer, protocol).catch(() => {});
+			// The manifest describes; it never instructs (§4). Nobody waits for this answer, so it
+			// may come after one on a connection that proved a grant.
+			fetchManifest(peer, protocol, undefined, { aside: true }).catch(() => {});
 		}
 		if (any) changed();
 	}
@@ -449,20 +450,25 @@ export function createConsumer({
 	 * @param {string} peer
 	 * @param {string} protocol
 	 * @param {import('@libp2p/interface').Connection} [on] ask on this connection
+	 * @param {{ aside?: boolean }} [options] `aside`: a look nobody waits for; its answer never takes
+	 *   the place of one that is proved
 	 */
-	async function fetchManifest(peer, protocol, on) {
+	async function fetchManifest(peer, protocol, on, { aside = false } = {}) {
 		const request = { manifest: { timestamp: BigInt(now()) } };
 		const { response, connection } = on
 			? { response: await exchangeOn(on, protocol, request), connection: on }
 			: await exchangeVia(peer, protocol, request, {});
 		const manifest = response.manifest?.manifest;
 		if (!manifest) throw new UcepError('INTERNAL', 'no manifest');
+		const { extensionId = '' } = parseProtocolId(protocol) ?? {};
+		const manifestProved = connection ? await signing.proved(connection, extensionId) : false;
+		// Read after that, so that what another answer brought meanwhile is seen.
 		const entry = await catalogue.get(key(peer, protocol));
-		if (entry) {
+		if (entry && !(aside && entry.manifestProved && !manifestProved)) {
 			await catalogue.set(key(peer, protocol), {
 				...entry,
 				manifest,
-				manifestProved: connection ? await signing.proved(connection, entry.extensionId) : false,
+				manifestProved,
 				lastSeen: now()
 			});
 			changed();
