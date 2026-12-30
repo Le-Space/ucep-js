@@ -18,7 +18,7 @@ import { circuitRelayServer, circuitRelayTransport } from '@libp2p/circuit-relay
 import { multiaddr } from '@multiformats/multiaddr';
 
 import { createConsumer, createProvider } from '../src/index.js';
-import { UP, passkey } from './helpers/sign-in.js';
+import { passkey } from './helpers/sign-in.js';
 
 const base = () => ({
 	connectionEncrypters: [noise()],
@@ -292,7 +292,7 @@ describe('signed in to a grant', () => {
 			libp2p: consumerNode,
 			label: 'Belege',
 			did: key.did,
-			signDid: (hash) => key.assert(hash, UP),
+			signDid: (hash) => key.assert(hash),
 			signStatement: (hash) => key.assert(hash),
 			signInPauseMs: 10,
 			now: () => Date.now() + ahead,

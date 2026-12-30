@@ -132,35 +132,30 @@ describe('signing in through a relay', () => {
 		assert.equal(key.prompts, 2);
 	});
 
-	test('what the provider says of itself stays proved after a reload, whichever answer comes last', async () => {
+	test('what the provider says of itself stays proved, whichever answer comes last', async () => {
 		await consumer.stop();
 		await consumerNode.hangUp(providerNode.peerId);
 		await until(() => open().length === 0);
 		// The same app after a reload: it holds the grant and knows nothing of the provider. Its
-		// first connection proves the grant. The look at a peer met for the first time takes a
-		// second one, which might have come back direct: it proves nothing, and here it is slow.
+		// look at a peer met for the first time goes over the relayed connection, which proved
+		// nothing, and is slow. The call meanwhile takes the direct one that came up beside it.
+		const relayed = await consumerNode.dial(multiaddr(through));
 		let answered = false;
 		/** @type {any} */ let look;
-		const slow = new Proxy(consumerNode, {
-			get(node, name) {
-				if (name !== 'dialProtocol') {
-					const value = Reflect.get(node, name);
-					return typeof value === 'function' ? value.bind(node) : value;
-				}
-				return async (
-					/** @type {any} */ _,
-					/** @type {string} */ protocol,
-					/** @type {any} */ options
-				) => {
-					await until(() => answered);
-					const second = await node.dial(multiaddr(through), { force: true });
-					look = await second.newStream(protocol, options);
-					return look;
-				};
+		const slowly = bound(relayed, {
+			newStream: async (/** @type {any} */ ...args) => {
+				await until(() => answered);
+				look = await relayed.newStream(...args);
+				return look;
 			}
 		});
 		const again = createConsumer({
-			libp2p: slow,
+			libp2p: bound(consumerNode, {
+				getConnections: (/** @type {any} */ id) =>
+					consumerNode
+						.getConnections(id)
+						.map((/** @type {any} */ c) => (c === relayed ? slowly : c))
+			}),
 			did: key.did,
 			signDid: (hash) => key.assert(hash),
 			signStatement: (hash) => key.assert(hash),
@@ -171,13 +166,27 @@ describe('signing in through a relay', () => {
 			const [{ manifest, manifestProved }] = await again.catalogue();
 			return { name: manifest?.name, manifestProved };
 		};
+		await again.start();
+		await providerNode.dial(consumerNode.getMultiaddrs()[0]);
+		await until(() => open().some((/** @type {any} */ c) => !c.limits));
 		await again.call(peer(), 'invoice', 'status');
 		const proved = { name: MANIFEST.name, manifestProved: true };
 		assert.deepEqual(await said(), proved);
+		assert.equal(look, undefined, 'the look is still on its way');
 		answered = true;
 		await until(() => look?.status === 'closed');
 		await new Promise((r) => setTimeout(r, 50)); // what the answer changes comes right after
-		assert.equal(open().length, 2);
 		assert.deepEqual(await said(), proved);
+		await again.stop();
 	});
 });
+
+/** An object with some of its members replaced. @param {any} target @param {any} instead */
+const bound = (target, instead) =>
+	new Proxy(target, {
+		get(_, name) {
+			if (name in instead) return instead[name];
+			const value = Reflect.get(target, name);
+			return typeof value === 'function' ? value.bind(target) : value;
+		}
+	});
