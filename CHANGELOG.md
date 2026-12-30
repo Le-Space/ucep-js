@@ -27,6 +27,9 @@ Meant for `0.3.0-draft.1`. Wire revision 3 of the specification, a draft there: 
 - `clientDataJSON` of a passkey's assertion has to be valid UTF-8, also in the DID proof of a pairing. Before, broken bytes were read as replacement characters, and the proof failed only if they touched the type or the challenge.
 - New exports: `inBandCommitment`, `checkStatement`, `statementText`, `parseStatement`, `STATEMENT_SECONDS`, `signInAsk`, `signInTranscript`, `signInProofA`, `signInProofP`, `signInProofC`, `replaceProof`, `replacedProof`.
 - Dev dependency `ucep-draft9`: the published `0.2.0-draft.9`, as the older side in the tests.
+- **A call no longer waits for a direct connection.** Once a minute, a call to a provider reached through a relay used to wait while libp2p tried its WebRTC addresses, six seconds each, although the relayed connection was open; between two browsers that cannot connect directly, a search stood still or failed. The call now goes over the open connection, and the direct one is tried beside it. With no connection open, the relayed address is dialled before the WebRTC ones.
+  - A request over 64 KiB on a limited connection still waits for the direct try, up to 15 seconds.
+  - An answer over 64 KiB on a limited connection fails with `TOO_LARGE`, as before; new is that this can happen while the direct connection is still coming up, where the call used to wait for it. Relays that grant `RELAY_BUDGET` (32 MiB) or more per connection are not affected.
 
 ## 0.2.0-draft.9 (2026-12-18)
 

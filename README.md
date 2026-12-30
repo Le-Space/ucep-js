@@ -80,7 +80,7 @@ const result = await consumer.call(peerId, 'invoice', 'create-eigenbeleg', { rea
 - `canonicalDidKey(did)` gives the same spelling to an app that stores or shows the DID.
 - A DID no provider could verify fails the pairing at once with `UcepError` `DID_SIGNATURE_INVALID`, before anything is sent. That covers a DID that is not a `did:key`, another key type, and a point not on P-256.
 
-Through a relay (two browsers), the consumer reuses the connection it has: libp2p would open a new relayed connection for every call, and a provider refuses more than five a second from the relay's address. Once a minute per peer it lets libp2p dial anyway, which may come back direct (WebRTC).
+Through a relay (two browsers), the consumer reuses the connection it has: libp2p would open a new relayed connection for every call, and a provider refuses more than five a second from the relay's address. Once a minute per peer it tries for a direct one (WebRTC) beside the calls. No call waits for that: it goes over the connection that is open, or over a relayed one when none is, and later calls go over the direct one once it is there. Only a request over 64 KiB on a **limited** connection (below) waits for the try, up to 15 seconds.
 
 ## Limits per extension
 
@@ -95,7 +95,7 @@ await consumer.limitsFor(peerId, 'belege-bridge'); // { request: 1048576, respon
 
 - The provider states the limits in the manifest's `limits`, reads requests up to them and refuses a longer length prefix before buffering it. It may not state less than the defaults.
 - The consumer sends and reads at most `min(its own, the stated limit)`; the defaults where the provider states none (an older provider) or the consumer sets none. It reads the manifest first when a request needs more than it knows of. A request over the limit fails **locally** with `UcepError` `TOO_LARGE` (its `limit` says the bytes allowed, `part` is `'request'`), before anything is sent; an answer over it fails with `TOO_LARGE` too.
-- On a **limited** connection (relayed, with a data limit below `RELAY_BUDGET`) 64 KiB holds both ways, whatever the manifest says: the consumer fails with `TOO_LARGE`, `open a direct connection first`.
+- On a **limited** connection (relayed, with a data limit below `RELAY_BUDGET`) 64 KiB holds both ways, whatever the manifest says: the consumer fails with `TOO_LARGE`, `open a direct connection first`. An answer can fail this way while a direct connection is still coming up; the library does not repeat the command by itself, since its handler has run.
 - Security: a bigger limit lets any peer that can open the stream make the provider buffer that much, eight streams at a time. State one only for peers admitted before the protocol, for example behind a gate of known devices, and only as big as the extension needs.
 
 ## Signing in to a grant

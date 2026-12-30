@@ -3,7 +3,8 @@
 // as two browsers are: three real libp2p nodes over WebSockets on this
 // machine (circuit relay v2 takes IP and DNS addresses only, not memory ones).
 // A relayed connection is limited, and libp2p dials a new one for every call
-// while it is the only one; the consumer reuses it instead.
+// while it is the only one; the consumer reuses it instead. What it does about
+// a direct one: direct-beside.test.js.
 
 import { after, before, describe, test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -92,70 +93,61 @@ describe('through a relay', () => {
 	});
 });
 
-describe('a new connection that does not come', () => {
-	test('the call goes over the relayed connection that is open', async () => {
-		// Once a minute the consumer lets libp2p dial, in case a direct
-		// connection comes back. When that dial fails – a WebRTC upgrade that
-		// stalls, then libp2p refusing a second connection to the same relayed
-		// address ("Duplicate multiaddr connection") – the relayed connection
-		// is still there and still carries the call.
-		let clock = Date.now();
-		const late = createConsumer({ libp2p: consumerNode, label: 'Belege', now: () => clock });
-		await late.start();
-		const peer = providerNode.peerId.toString();
-		await late.addProvider(through);
-		await late.call(peer, 'invoice', 'help', {});
-		clock += 61_000;
-		const dialProtocol = consumerNode.dialProtocol.bind(consumerNode);
+describe('a dial libp2p refuses beside the connection it opened', () => {
+	// An invitation names the provider's WebRTC address through the relay
+	// beside the relayed one. WebRTC is arranged over a relayed connection; when
+	// it does not come up, libp2p goes on to the relayed address and refuses it
+	// as a duplicate of that connection – which is open, and serves.
+	const refusing = async (
+		/** @type {(consumer: any, refused: () => number) => Promise<void>} */ run
+	) => {
+		await Promise.all(
+			consumerNode.getConnections(providerNode.peerId).map((/** @type {any} */ c) => c.close())
+		);
+		const dial = consumerNode.dial.bind(consumerNode);
 		let refused = 0;
-		consumerNode.dialProtocol = async () => {
+		consumerNode.dial = async () => {
+			await dial(multiaddr(through));
 			refused++;
 			const error = new Error('Duplicate multiaddr connection');
 			error.name = 'InvalidMultiaddrError';
 			throw error;
 		};
+		const fresh = createConsumer({ libp2p: consumerNode, label: 'Belege' });
+		await fresh.start();
 		try {
-			const before = served;
-			const answer = await late.call(peer, 'invoice', 'help', {});
-			assert.equal(refused, 1, 'libp2p was left to dial once');
-			assert.equal(answer.served, before + 1);
+			await run(fresh, () => refused);
 			const connections = consumerNode.getConnections(providerNode.peerId);
 			assert.equal(connections.length, 1);
 			assert.ok(connections[0].limits, 'over the relayed connection');
 		} finally {
-			consumerNode.dialProtocol = dialProtocol;
-			await late.stop?.();
-		}
-	});
-});
-
-describe('a dial that fails beside an open connection', () => {
-	test('the provider is found over the relayed connection that is open', async () => {
-		// The browser's case (Belege): the invitation names the provider's
-		// WebRTC address through the relay too. WebRTC does not come up, libp2p
-		// tries the relayed address next and refuses it as a duplicate of the
-		// relayed connection WebRTC was signalled over – which is open.
-		let clock = Date.now();
-		const fresh = createConsumer({ libp2p: consumerNode, label: 'Belege', now: () => clock });
-		await fresh.start();
-		assert.ok(consumerNode.getConnections(providerNode.peerId).length, 'a connection is open');
-		// A minute on: libp2p is left to dial again, in case it comes back direct.
-		clock += 61_000;
-		const dial = consumerNode.dial.bind(consumerNode);
-		let refused = 0;
-		consumerNode.dial = async () => {
-			refused++;
-			const error = new Error('Duplicate multiaddr connection');
-			error.name = 'InvalidMultiaddrError';
-			throw error;
-		};
-		try {
-			const found = await fresh.addProvider(through);
-			assert.equal(refused, 1, 'libp2p was left to dial once');
-			assert.equal(found.reachable, true);
-		} finally {
 			consumerNode.dial = dial;
-			await fresh.stop?.();
+			await fresh.stop();
 		}
+	};
+
+	test('the provider is found over it, and a call goes over it', async () => {
+		await refusing(async (fresh, refused) => {
+			const found = await fresh.addProvider(through);
+			assert.equal(refused(), 1);
+			assert.equal(found.reachable, true);
+			const before = served;
+			const answer = await fresh.call(providerNode.peerId.toString(), 'invoice', 'help', {});
+			assert.equal(answer.served, before + 1);
+			assert.equal(refused(), 1, 'the call dials nothing');
+		});
+	});
+
+	test('a call that has to dial goes over it too', async () => {
+		await refusing(async (fresh, refused) => {
+			await fresh.addProvider(through);
+			await Promise.all(
+				consumerNode.getConnections(providerNode.peerId).map((/** @type {any} */ c) => c.close())
+			);
+			const before = served;
+			const answer = await fresh.call(providerNode.peerId.toString(), 'invoice', 'help', {});
+			assert.ok(refused() > 1, 'it had to dial');
+			assert.equal(answer.served, before + 1);
+		});
 	});
 });

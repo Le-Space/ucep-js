@@ -42,10 +42,12 @@ sequenceDiagram
     end
 ```
 
-The consumer reuses the connection it has. While it is only relayed, it lets
-libp2p dial again at most once a minute per peer, which may come back direct
-(`reusable()` in `src/consumer.js`); otherwise libp2p opened a new relayed
-connection per call, and the provider refused them from the sixth a second.
+The consumer reuses the connection it has (`reuse()` in `src/consumer.js`);
+otherwise libp2p opened a new relayed connection per call, and the provider
+refused them from the sixth a second. While it is only relayed, the consumer
+tries the WebRTC addresses at most once a minute per peer, beside the calls
+(`tryDirect()`). With no connection open, it dials all other addresses before
+the WebRTC ones (`dialSoonest()`): libp2p would try those first, six seconds each.
 
 ## 2. Discovery: identify, never pubsub
 
