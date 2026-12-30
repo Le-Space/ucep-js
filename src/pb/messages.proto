@@ -1,12 +1,23 @@
 // SPDX-License-Identifier: MIT
 // Universal Connectivity Extension Protocol (UCEP), wire messages.
 //
-// Status: Working Draft. See ucep.md and ucep-auth.md.
+// Status: Working Draft, wire revision 3. See ucep.md and ucep-auth.md.
 //
 // Compatibility: every field number of the original draft
 // (js-libp2p-examples, examples/js-libp2p-example-yjs-libp2p/protobuf/extension.proto)
 // keeps its number and meaning. Everything marked "since 0.2" is an
 // addition; a 0.1 peer ignores it (proto3 unknown-field rules).
+//
+// Everything marked "since revision 3" is an addition on the wire as well,
+// and a revision-2 peer skips it. What a provider that sets
+// ExtensionManifest.signIn answers is not what revision 2 says, though:
+// see ucep.md §10 and §10.1 for what a revision-2 consumer meets there.
+//
+// Enums: from revision 3 on a decoder MUST NOT fail on an enum value it does
+// not know (ucep.md §10). Decoders of revision 2 exist that do. Revision 3
+// therefore adds no value to PairingMode, PairResponse.Status or
+// DidProof.Format, and its new ErrorCode values are sent only in a
+// SignInResponse or in answer to a PairRequest that sets signIn.
 
 syntax = "proto3";
 
@@ -29,6 +40,10 @@ message ExtensionManifest {
   repeated PairingMode pairingModes = 10; // pairing modes the provider accepts; empty = no pairing
   repeated ScopeInfo scopes = 11;         // every scope any command may require
   Limits limits = 12;                     // optional: larger limits of this extension (ucep.md §11); absent = defaults
+
+  // since revision 3
+  bool signIn = 13;                       // the provider offers sign-in for this extension: its grants are opened by
+                                          // signing in, commands with a scope are served on sessions only (ucep-auth.md §6.1)
 }
 
 // Limits an extension states above the defaults of ucep.md §11, in bytes.
@@ -39,6 +54,8 @@ message Limits {
   uint32 response = 2;                    // largest Response message the provider sends; default 1 MiB
 }
 
+// Signing in is not a pairing mode: revision 3 adds no value here (see the
+// note on enums at the top). It is announced by ExtensionManifest.signIn.
 enum PairingMode {
   PAIRING_MODE_UNSPECIFIED = 0;
   INVITATION = 1;                         // QR code / link with a one-time secret (ucep-auth.md §5.1)
@@ -72,6 +89,7 @@ message Request {
     CommandRequest command = 2;
     PairRequest pair = 3;                 // since 0.2
     UnpairRequest unpair = 4;             // since 0.2
+    SignInRequest signIn = 5;             // since revision 3
   }
 }
 
@@ -81,6 +99,7 @@ message Response {
     CommandResponse command = 2;
     PairResponse pair = 3;                // since 0.2
     UnpairResponse unpair = 4;            // since 0.2
+    SignInResponse signIn = 5;            // since revision 3
   }
 }
 
@@ -98,7 +117,7 @@ message ManifestResponse {
 // ---------------------------------------------------------------- commands
 
 message CommandRequest {
-  string requestId = 1;                   // unique per consumer, <= 128 bytes; ULID or UUID recommended
+  string requestId = 1;                   // unique per grant (public commands: per consumer), <= 128 bytes; ULID or UUID recommended
   string extensionId = 2;
   string command = 3;
   repeated string args = 4;               // 0.1 style positional arguments
@@ -124,9 +143,10 @@ enum ErrorCode {
   UNKNOWN_EXTENSION = 1;
   UNKNOWN_COMMAND = 2;
   INVALID_ARGUMENTS = 3;
-  PAIRING_REQUIRED = 4;                   // command needs a scope and the peer holds no grant
+  PAIRING_REQUIRED = 4;                   // command needs a scope and the provider finds no grant: none of this PeerId,
+                                          // or, where it offers sign-in, no session on this connection
   SCOPE_MISSING = 5;                      // peer holds a grant, but not this scope
-  GRANT_EXPIRED = 6;
+  GRANT_EXPIRED = 6;                      // also an answer to a sign-in, after proofC
   RATE_LIMITED = 7;
   TOO_LARGE = 8;
   INTERNAL = 9;
@@ -140,10 +160,20 @@ enum ErrorCode {
   SCOPE_NOT_OFFERED = 24;
   DID_SIGNATURE_INVALID = 25;
   PAIRING_DENIED = 26;
-  PAIRING_DISABLED = 27;                  // in-band outside a pairing window, or mode not offered
+  PAIRING_DISABLED = 27;                  // in-band outside a pairing window, or mode not offered; also: the provider
+                                          // offers sign-in and the PairRequest does not set signIn
   PAIRING_UNKNOWN = 28;                   // in-band: no such pending pairing for this peer
   COMMITMENT_MISMATCH = 29;               // in-band: reveal does not match the commitment
-  DID_REQUIRED = 30;                      // pairing: the extension requires a bound DID (ucep-auth.md §9)
+  DID_REQUIRED = 30;                      // pairing: the extension requires a bound DID (ucep-auth.md §9),
+                                          // or the provider offers sign-in; there also for a RAW didProof
+                                          // where the extension allows no RAW statement
+
+  // since revision 3 (ucep-auth.md §7). Sent only in a SignInResponse, or in a
+  // PairResponse to a PairRequest that sets signIn: never to a revision-2 consumer.
+  SIGN_IN_FAILED = 31;                    // sign-in: the one answer to every failure before proofC has verified
+  STATEMENT_REFUSED = 32;                 // sign-in: the statement or its proof was refused; providerTime is set
+  DID_MISMATCH = 33;                      // sign-in: the statement's DID is not the grant's
+  REPLACE_REFUSED = 34;                   // pairing: the grant named in replaceGrantId is not replaced
 }
 
 // ---------------------------------------------------------------- pairing (since 0.2)
@@ -162,6 +192,14 @@ message PairRequest {
   bytes commitment = 9;                   // in-band step 1: SHA-256(nonceC)
   bytes nonce = 10;                       // in-band step 2: nonceC, 32 bytes
   string pairingId = 11;                  // in-band step 2
+
+  // since revision 3
+  bool signIn = 12;                       // the consumer can sign in; a provider that offers sign-in refuses a
+                                          // request without it with PAIRING_DISABLED
+  string replaceGrantId = 13;             // optional: the grant this pairing replaces (ucep-auth.md §5.3);
+                                          // sent where didProof is sent
+  bytes replaceProof = 14;                // required iff replaceGrantId is set:
+                                          // HMAC-SHA256(oldGrantSecret, "replace\n" || transcript), 32 bytes
 }
 
 message DidProof {
@@ -192,6 +230,12 @@ message PairResponse {
   int64 retryAfterMs = 7;                 // set when PENDING
   string pairingId = 8;                   // in-band: set in the answer to step 1
   bytes nonce = 9;                        // in-band: nonceP, set in the answer to step 1
+
+  // since revision 3
+  bytes grantSecret = 10;                 // GRANTED by a provider that offers sign-in: 32 random bytes, sent only
+                                          // in this answer and its repeats (ucep-auth.md §2.1)
+  bytes replacedProof = 11;               // GRANTED of a replacement:
+                                          // HMAC-SHA256(oldGrantSecret, "replaced\n" || transcript || "\n" || grantId), 32 bytes
 }
 
 message UnpairRequest {
@@ -202,4 +246,42 @@ message UnpairRequest {
 message UnpairResponse {
   bool success = 1;
   ErrorCode errorCode = 2;
+}
+
+// ---------------------------------------------------------------- signing in (since revision 3)
+
+// Two requests on new streams of one connection (ucep-auth.md §6.3).
+// First request:  extensionId, grantId, nonce (nonceC), proof (proofA).
+// Second request: extensionId, signInId, did, statement, statementProof, proof (proofC).
+message SignInRequest {
+  string extensionId = 1;
+  string grantId = 2;                     // first request; <= 64 characters from [A-Za-z0-9_-]
+  bytes nonce = 3;                        // first request: nonceC, 32 bytes
+  bytes proof = 4;                        // first request: proofA; second request: proofC; 32 bytes
+  string signInId = 5;                    // second request; empty in the first
+  string did = 6;                         // second request: the DID of the statement's second line
+  bytes statement = 7;                    // second request: the five lines of ucep-auth.md §6.2, UTF-8
+  DidProof statementProof = 8;            // second request: over SHA-256(statement), in place of transcriptHash.
+                                          // WEBAUTHN with the UV flag; RAW only where the extension's document
+                                          // allows a RAW statement (ucep-auth.md §6.2)
+  int64 timestamp = 9;                    // ms since Unix epoch, informational
+}
+
+message SignInResponse {
+  enum Status {
+    STATUS_UNSPECIFIED = 0;
+    GRANTED = 1;                          // the connection holds a session
+    PENDING = 2;                          // answer to the first request: the provider proved the grant
+    DENIED = 3;
+  }
+  Status status = 1;
+  string signInId = 2;                    // set when PENDING
+  bytes nonce = 3;                        // set when PENDING: nonceP, 32 bytes
+  bytes proof = 4;                        // set when PENDING: proofP, 32 bytes
+  repeated string scopes = 5;             // set when GRANTED: the grant's scopes
+  ErrorCode errorCode = 6;                // set when DENIED: SIGN_IN_FAILED, GRANT_EXPIRED, STATEMENT_REFUSED,
+                                          // DID_MISMATCH or RATE_LIMITED
+  string error = 7;
+  int64 providerTime = 8;                 // set with STATEMENT_REFUSED: the provider's clock, Unix seconds
+  int64 retryAfterMs = 9;                 // set with RATE_LIMITED
 }

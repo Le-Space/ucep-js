@@ -102,7 +102,7 @@ describe('UCEP over libp2p', () => {
 		await until(async () => (await consumer.catalogue())[0]?.manifest != null);
 		const [entry] = await consumer.catalogue();
 		assert.equal(entry.status, 'online');
-		assert.equal(entry.manifest.ucepVersion, 2);
+		assert.equal(entry.manifest.ucepVersion, 3);
 		assert.deepEqual(entry.manifest.pairingModes, ['INVITATION', 'IN_BAND']);
 		assert.equal(
 			entry.manifest.commands.find((/** @type {any} */ c) => c.name === 'create-eigenbeleg').scope,

@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: MIT
 // Binding a DID to a pairing (ucep-auth.md §9): `did:key` with an Ed25519 or
 // a P-256 key, proved by a signature over the transcript hash – made
-// directly (RAW) or by a passkey (WEBAUTHN). WebCrypto only.
+// directly (RAW) or by a passkey (WEBAUTHN). Since wire revision 3 also the
+// statement of a sign-in (§6.2): the same kind of proof over
+// SHA-256(statement), checked more strictly. WebCrypto only.
 
 import { concat, sha256, toBase64url } from './crypto.js';
+import { LIMITS } from './protocol.js';
+import { STATEMENT_AHEAD_SECONDS, STATEMENT_SECONDS, parseStatement } from './transcript.js';
 
 const subtle = globalThis.crypto.subtle;
 const B58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
@@ -172,8 +176,38 @@ async function verify(key, signature, data) {
  * @property {Uint8Array} [clientDataJSON]
  */
 
+/** Flags of `authenticatorData`: user present, user verified. */
+const FLAG_UP = 0x01;
+const FLAG_UV = 0x04;
+
+/**
+ * The checks of §9 on a WebAuthn assertion, without its flags: the type, the challenge and the
+ * signature. The relying party ID and the origin are not checked: a provider cannot know them.
+ *
+ * @param {{ type: 'Ed25519' | 'P-256', publicKey: Uint8Array }} key
+ * @param {DidProof} proof
+ * @param {Uint8Array} challenge
+ * @returns {Promise<{ verified: boolean, flags: number }>}
+ */
+async function assertion(key, proof, challenge) {
+	if (key.type !== 'P-256') return { verified: false, flags: 0 };
+	const authData = proof.authenticatorData ?? new Uint8Array();
+	const clientDataJSON = proof.clientDataJSON ?? new Uint8Array();
+	const client = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(clientDataJSON));
+	if (client === null || typeof client !== 'object') return { verified: false, flags: 0 };
+	if (client.type !== 'webauthn.get') return { verified: false, flags: 0 };
+	if (client.challenge !== toBase64url(challenge)) return { verified: false, flags: 0 };
+	if (authData.length < 37) return { verified: false, flags: 0 };
+	const signed = concat(authData, await sha256(clientDataJSON));
+	const verified = await verify(key, derToRaw(proof.signature), signed);
+	return { verified, flags: authData[32] };
+}
+
 /**
  * Whether `proof` shows that the holder of `did` signed `transcriptHash`.
+ *
+ * This is the DID proof of a pairing (§9): a passkey's assertion needs the UP flag. It is not the
+ * check of a statement, which `checkStatement` makes: a provider MUST NOT take one for the other.
  *
  * @param {string} did
  * @param {DidProof} proof
@@ -183,16 +217,72 @@ export async function verifyDidProof(did, proof, transcriptHash) {
 	try {
 		const key = parseDidKey(did);
 		if (proof.format === 'RAW') return await verify(key, proof.signature, transcriptHash);
-		if (proof.format !== 'WEBAUTHN' || key.type !== 'P-256') return false;
-		const authData = proof.authenticatorData ?? new Uint8Array();
-		const clientDataJSON = proof.clientDataJSON ?? new Uint8Array();
-		const client = JSON.parse(new TextDecoder().decode(clientDataJSON));
-		if (client.type !== 'webauthn.get') return false;
-		if (client.challenge !== toBase64url(transcriptHash)) return false;
-		if (authData.length < 37 || (authData[32] & 0x01) === 0) return false; // user present
-		const signed = concat(authData, await sha256(clientDataJSON));
-		return await verify(key, derToRaw(proof.signature), signed);
+		if (proof.format !== 'WEBAUTHN') return false;
+		const { verified, flags } = await assertion(key, proof, transcriptHash);
+		return verified && (flags & FLAG_UP) !== 0; // user present
 	} catch {
 		return false;
 	}
+}
+
+/**
+ * @typedef {'form' | 'proof-format' | 'proof' | 'user-verification' | 'peer' | 'lifetime' | 'issued-ahead' | 'ended'} StatementRule
+ *   why a statement is refused; the names of the spec's test vectors
+ */
+
+/**
+ * What a provider checks of a statement and its proof (ucep-auth.md §6.2), and a consumer of the
+ * one it is about to keep. The proof is over SHA-256(statement), in place of the transcript hash
+ * of a pairing:
+ *
+ * - `WEBAUTHN`, the rule: the assertion of §9, and both the UP and the UV flag (user verified);
+ * - `RAW`: only with `allowRaw`, that is where the extension's document says explicitly that a
+ *   statement may be RAW.
+ *
+ * @param {object} p
+ * @param {Uint8Array} p.statement the five lines, as sent
+ * @param {DidProof} p.proof
+ * @param {string} p.peerId the PeerId the statement must name: `connection.remotePeer`, never a field of a message
+ * @param {number} p.now the checker's clock, Unix seconds
+ * @param {boolean} [p.allowRaw]
+ * @returns {Promise<{ ok: true, did: string, peerId: string, issuedAt: number, expiresAt: number } | { ok: false, rule: StatementRule }>}
+ */
+export async function checkStatement({ statement, proof, peerId, now, allowRaw = false }) {
+	/** @param {StatementRule} rule */
+	const refused = (rule) => /** @type {const} */ ({ ok: false, rule });
+	if (!(statement instanceof Uint8Array) || !proof) return refused('form');
+	const size =
+		statement.length +
+		(proof.signature?.length ?? 0) +
+		(proof.authenticatorData?.length ?? 0) +
+		(proof.clientDataJSON?.length ?? 0);
+	if (size > LIMITS.statement) return refused('form');
+	const parsed = parseStatement(statement);
+	if (!parsed) return refused('form');
+	if (proof.format !== 'WEBAUTHN' && !(proof.format === 'RAW' && allowRaw)) {
+		return refused('proof-format');
+	}
+	// A DID whose key cannot be read from the DID is a proof that does not verify.
+	let flags = FLAG_UP | FLAG_UV;
+	try {
+		const key = parseDidKey(parsed.did);
+		const challenge = await sha256(statement);
+		if (proof.format === 'RAW') {
+			if (!(await verify(key, proof.signature, challenge))) return refused('proof');
+		} else {
+			const a = await assertion(key, proof, challenge);
+			if (!a.verified) return refused('proof');
+			flags = a.flags;
+		}
+	} catch {
+		return refused('proof');
+	}
+	// A statement takes the UV flag beside the UP flag that §9 asks for.
+	if ((flags & FLAG_UP) === 0 || (flags & FLAG_UV) === 0) return refused('user-verification');
+	if (parsed.peerId !== peerId) return refused('peer');
+	const { issuedAt, expiresAt } = parsed;
+	if (expiresAt <= issuedAt || expiresAt - issuedAt > STATEMENT_SECONDS) return refused('lifetime');
+	if (issuedAt > now + STATEMENT_AHEAD_SECONDS) return refused('issued-ahead');
+	if (now > expiresAt) return refused('ended');
+	return { ok: true, ...parsed };
 }
