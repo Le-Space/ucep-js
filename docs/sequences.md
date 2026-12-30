@@ -47,7 +47,7 @@ otherwise libp2p opened a new relayed connection per call, and the provider
 refused them from the sixth a second. While it is only relayed, the consumer
 tries the WebRTC addresses at most once a minute per peer, beside the calls
 (`tryDirect()`). With no connection open, it dials all other addresses before
-the WebRTC ones (`connect()`): libp2p would try those first, six seconds each.
+the WebRTC ones (`dialSoonest()`): libp2p would try those first, six seconds each.
 
 ## 2. Discovery: identify, never pubsub
 
@@ -198,9 +198,43 @@ sequenceDiagram
     D-->>Ph: {status, json | base64} (≤ 1 MiB direct, 64 KiB relayed)
 ```
 
+## 7. Signing in to a grant (`signIn: true`)
+
+Where the provider offers sign-in, a grant has a secret and a DID, and each
+connection signs in for itself: two short requests, no person, the same
+statement for a day. Neither side goes by the other's PeerId.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor U as Consumer's human
+    participant C as Consumer
+    participant P as Provider
+
+    Note over C,P: a connection, relayed or direct, new or reused
+    C->>P: SignInRequest(grantId, nonceC, proofA)
+    P->>P: holds the grant, proofA verifies
+    P-->>C: PENDING (signInId, nonceP, proofP)
+    C->>C: proofP verifies, else nothing more is sent on this connection
+    opt no statement for this PeerId and day yet
+        C->>U: passkey, with user verification
+        U-->>C: signs "this DID uses this PeerId until …"
+    end
+    C->>P: SignInRequest(signInId, did, statement, statementProof, proofC)
+    P->>P: proofC, expiry, statement, then: is this DID the grant's?
+    P-->>C: GRANTED: this connection holds a session
+    C->>P: CommandRequest on the same connection
+    P-->>C: answer, under the grant of the session
+    Note over C,P: the connection closes, the statement ends, or the grant is revoked: the session ends
+    C->>P: CommandRequest on another connection, or after that
+    P-->>C: PAIRING_REQUIRED, nothing ran
+    Note over C: signs in there and sends the same requestId again
+```
+
 ## Limits that apply to every extension
 
 - A request up to 64 KiB, an answer up to 1 MiB over a direct connection and
   64 KiB while relayed (`LIMITS` in `src/protocol.js`); 60 s to answer.
-- Idempotent commands keep their result for a day per requestId.
+- Idempotent commands keep their result for a day per requestId, of one PeerId,
+  or of one grant where the provider offers sign-in.
 - A provider handles at most 8 inbound streams per connection on its protocol.

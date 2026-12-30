@@ -18,6 +18,7 @@ import { circuitRelayServer, circuitRelayTransport } from '@libp2p/circuit-relay
 import { multiaddr } from '@multiformats/multiaddr';
 
 import { createConsumer, createProvider } from '../src/index.js';
+import { UP, passkey } from './helpers/sign-in.js';
 
 const base = () => ({
 	connectionEncrypters: [noise()],
@@ -37,6 +38,7 @@ const AT_ONCE = 2_000;
 /** @type {any} */ let relay;
 /** @type {any} */ let providerNode;
 /** @type {any} */ let provider;
+/** @type {any} */ let signed;
 /** @type {any} */ let consumerNode;
 /** @type {any} */ let consumer;
 /** @type {string} */ let relayAddr;
@@ -151,6 +153,24 @@ before(async () => {
 		limits: { request: MEBIBYTE }
 	});
 	await provider.start();
+	signed = createProvider({
+		libp2p: providerNode,
+		manifest: {
+			id: 'signed',
+			name: 'Rechnungen',
+			version: '0.1.0',
+			scopes: [{ name: 'signed:text:measure', description: 'Measure a text' }]
+		},
+		signIn: true,
+		commands: {
+			measure: {
+				scope: 'signed:text:measure',
+				handler: ({ argsJson }) => ({ length: argsJson.text.length })
+			}
+		},
+		limits: { request: MEBIBYTE }
+	});
+	await signed.start();
 });
 
 /** `…/p2p-circuit/p2p/<peer>` → `…/p2p-circuit/webrtc/p2p/<peer>` @param {any} ma */
@@ -255,6 +275,60 @@ describe('a request too large for the relayed connection', () => {
 		await assert.rejects(consumer.call(peer, 'invoice', 'measure', { text }), {
 			code: 'TOO_LARGE'
 		});
+	});
+});
+
+describe('signed in to a grant', () => {
+	/** @type {any} */ let member;
+	let ahead = 0;
+	const measure = (/** @type {number} */ length) =>
+		member.call(peer, 'signed', 'measure', { text: 'x'.repeat(length) });
+
+	beforeEach(async () => {
+		const key = await passkey();
+		ahead = 0;
+		webrtc.way = 'refuse';
+		member = createConsumer({
+			libp2p: consumerNode,
+			label: 'Belege',
+			did: key.did,
+			signDid: (hash) => key.assert(hash, UP),
+			signStatement: (hash) => key.assert(hash),
+			signInPauseMs: 10,
+			now: () => Date.now() + ahead,
+			limits: { request: MEBIBYTE }
+		});
+		await member.start();
+		const { uri } = await signed.createInvitation({
+			scopes: ['signed:text:measure'],
+			addrs: [through]
+		});
+		await member.pairWithInvitation(uri);
+		assert.deepEqual(await measure(5), { length: 5 });
+		await until(() => consumerNode.getDialQueue().length === 0);
+		// A minute on, a direct try is due again.
+		ahead = 61_000;
+		webrtc.dials = [];
+	});
+
+	afterEach(() => member.stop());
+
+	test('a call does not wait for WebRTC', async () => {
+		webrtc.way = 'stall';
+		const { answer, ms } = await timed(() => measure(5));
+		assert.deepEqual(answer, { length: 5 });
+		assert.ok(ms < AT_ONCE, `answered after ${Math.round(ms)} ms`);
+		await until(() => webrtc.dials.length === 1);
+	});
+
+	test('a request too large for the relayed connection signs in on the direct one', async () => {
+		webrtc.way = 'connect';
+		assert.deepEqual(await measure(200 * 1024), { length: 200 * 1024 });
+		assert.ok(member.sessions().some((/** @type {any} */ x) => !x.limited));
+	});
+
+	test('and fails as before when no direct connection comes', async () => {
+		await assert.rejects(measure(200 * 1024), { code: 'TOO_LARGE' });
 	});
 });
 

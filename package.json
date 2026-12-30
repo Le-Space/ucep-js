@@ -41,6 +41,7 @@
     "esbuild": "0.28.2",
     "libp2p": "3.3.11",
     "prettier": "3.6.2",
-    "protons": "10.0.5"
+    "protons": "10.0.5",
+    "ucep-draft9": "npm:@le-space/ucep@0.2.0-draft.9"
   }
 }
