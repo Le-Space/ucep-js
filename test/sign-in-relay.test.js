@@ -13,7 +13,7 @@ import { identify, identifyPush } from '@libp2p/identify';
 import { circuitRelayServer, circuitRelayTransport } from '@libp2p/circuit-relay-v2';
 
 import { createConsumer, createProvider } from '../src/index.js';
-import { MANIFEST, READ, UP, passkey, until } from './helpers/sign-in.js';
+import { MANIFEST, READ, passkey, until } from './helpers/sign-in.js';
 
 const base = () => ({
 	connectionEncrypters: [noise()],
@@ -74,7 +74,7 @@ before(async () => {
 		libp2p: consumerNode,
 		label: 'Belege (Test)',
 		did: key.did,
-		signDid: (hash) => key.assert(hash, UP),
+		signDid: (hash) => key.assert(hash),
 		signStatement: (hash) => key.assert(hash),
 		signInPauseMs: 10
 	});

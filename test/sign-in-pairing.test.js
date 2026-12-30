@@ -8,8 +8,17 @@ import assert from 'node:assert/strict';
 import { pbStream } from '@libp2p/utils';
 import * as draft9 from 'ucep-draft9';
 
-import { UcepError, createConsumer, createProvider, memoryStore, messages } from '../src/index.js';
-import { randomBytes } from '../src/crypto.js';
+import {
+	UcepError,
+	createConsumer,
+	createProvider,
+	inBandCommitment,
+	memoryStore,
+	messages,
+	signInProofP,
+	signInTranscript
+} from '../src/index.js';
+import { fromHex, randomBytes } from '../src/crypto.js';
 import {
 	CREATE,
 	MANIFEST,
@@ -71,7 +80,7 @@ async function app(options = {}) {
 		libp2p: consumerNode,
 		label: 'Belege (Test)',
 		did: key.did,
-		signDid: (hash) => key.assert(hash, UP),
+		signDid: (hash) => key.assert(hash),
 		signStatement: (hash) => key.assert(hash),
 		store,
 		signInPauseMs: 10,
@@ -110,6 +119,34 @@ const refusal = (code, text) => (/** @type {any} */ e) => {
 	if (text) assert.match(e.message, text);
 	return true;
 };
+
+/**
+ * A peer whose answers a test writes itself.
+ *
+ * @param {any} libp2p @param {(req: any) => any} answer
+ * @returns {Promise<{ kind: string, on: string, req: any }[]>} what it was sent, and on which connection
+ */
+async function scripted(libp2p, answer) {
+	/** @type {{ kind: string, on: string, req: any }[]} */ const got = [];
+	await libp2p.handle(
+		PROTOCOL,
+		async (/** @type {any} */ stream, /** @type {any} */ connection) => {
+			const pb = pbStream(stream);
+			const req = /** @type {any} */ (await pb.read(messages.Request));
+			const kind = ['manifest', 'pair', 'signIn', 'command'].find((k) => req[k]) ?? '';
+			got.push({ kind, on: connection.id, req });
+			await pb.write(await answer(req), messages.Response);
+			await stream.close();
+		}
+	);
+	return got;
+}
+/** @param {any} [more] */
+const manifestAnswer = (more = {}) => ({
+	manifest: {
+		manifest: { ...MANIFEST, ucepVersion: 3, pairingModes: ['INVITATION', 'IN_BAND'], ...more }
+	}
+});
 
 describe('pairing with a provider that offers sign-in', () => {
 	test('in-band, with a passkey; the grant is there when the human approves', async () => {
@@ -173,6 +210,107 @@ describe('pairing with a provider that offers sign-in', () => {
 		const { provider } = await serve({ signIn: true, allowRawStatement: true });
 		const { uri } = await provider.createInvitation({ scopes: [READ] });
 		await consumer.pairWithInvitation(uri);
+		assert.deepEqual(await consumer.call(peer(), 'invoice', 'status'), { state: 'created' });
+	});
+});
+
+describe('a passkey that does not verify its user', () => {
+	test('learns at the pairing that it cannot sign in, in both modes', async () => {
+		const { provider } = await serve({ signIn: true });
+		const { consumer } = await app({ signDid: (/** @type {any} */ h) => key.assert(h, UP) });
+		const { uri } = await provider.createInvitation({ scopes: [READ] });
+		await assert.rejects(
+			consumer.pairWithInvitation(uri),
+			refusal('DID_REQUIRED', /verifies its user/)
+		);
+		provider.openPairingWindow();
+		await assert.rejects(
+			consumer.pairInBand(peer(), 'invoice', { scopes: [READ], onCode: () => {} }),
+			refusal('DID_REQUIRED', /verifies its user/)
+		);
+		assert.deepEqual(await provider.grants(), []);
+	});
+});
+
+describe('which commitment the consumer makes in-band', () => {
+	const inBand = (/** @type {any} */ consumer) =>
+		consumer.pairInBand(peer(), 'invoice', { scopes: [READ], onCode: () => {} });
+
+	test('it goes by a manifest fetched right before, on the connection of the pairing', async () => {
+		const { consumer } = await app();
+		let offers = false;
+		const got = await scripted(providerNode, (req) =>
+			req.manifest
+				? manifestAnswer(offers ? { signIn: true } : {})
+				: { pair: { status: 'DENIED', errorCode: 'RATE_LIMITED' } }
+		);
+		await consumer.addProvider(providerNode.getMultiaddrs()[0].toString());
+		await until(async () => (await consumer.catalogue()).some((e) => e.manifest));
+		// It began to offer sign-in since it was met.
+		offers = true;
+		// A second connection beside the first.
+		await consumerNode.dial(providerNode.getMultiaddrs()[0], { force: true });
+		await assert.rejects(inBand(consumer), refusal('RATE_LIMITED'));
+		const [before, step1] = got.slice(-2);
+		assert.deepEqual([before.kind, step1.kind], ['manifest', 'pair']);
+		assert.equal(before.on, step1.on);
+		assert.equal(step1.req.pair.commitment.length, 32);
+		assert.equal(step1.req.pair.did, '', 'the DID itself comes in step 2');
+	});
+
+	test('it covers the DID there, and only nonceC at a provider that does not offer sign-in', async () => {
+		for (const signIn of [true, false]) {
+			const { consumer } = await app();
+			const nonceP = randomBytes(32);
+			const got = await scripted(providerNode, (req) => {
+				if (req.manifest) return manifestAnswer({ signIn });
+				return req.pair.pairingId
+					? { pair: { status: 'DENIED', errorCode: 'PAIRING_DENIED' } }
+					: { pair: { status: 'PENDING', pairingId: 'made-up', nonce: nonceP } };
+			});
+			await consumer.addProvider(providerNode.getMultiaddrs()[0].toString());
+			await assert.rejects(inBand(consumer), refusal('PAIRING_DENIED'));
+			const [step1, step2] = got.filter((x) => x.kind === 'pair').map((x) => x.req.pair);
+			assert.equal(step1.signIn, true, 'what a consumer that can sign in always says');
+			const { nonce, did } = step2;
+			assert.equal(did, key.did);
+			assert.deepEqual(
+				step1.commitment,
+				await inBandCommitment({ nonceC: nonce, did, signIn }),
+				`signIn: ${signIn}`
+			);
+			assert.equal(got.filter((x) => x.kind === 'pair').length, 2, 'no other pairing started');
+			await providerNode.unhandle(PROTOCOL);
+			await consumer.stop();
+		}
+	});
+
+	test('a provider that changes while the user signs the statement: nothing is sent', async () => {
+		let offers = true;
+		const got = await scripted(providerNode, () => manifestAnswer({ signIn: offers }));
+		const { consumer } = await app({
+			signStatement: (/** @type {any} */ hash) => {
+				offers = false;
+				return key.assert(hash);
+			}
+		});
+		await consumer.addProvider(providerNode.getMultiaddrs()[0].toString());
+		await assert.rejects(inBand(consumer), refusal('PAIRING_DISABLED', /pair again/));
+		assert.ok(got.every((x) => x.kind === 'manifest'));
+	});
+
+	test('a provider that began to offer sign-in since it was met: the pairing goes through', async () => {
+		const store = { grants: memoryStore(), invitations: memoryStore() };
+		const before = await serve({ store });
+		const { consumer } = await app();
+		await consumer.addProvider(providerNode.getMultiaddrs()[0].toString());
+		await until(async () => (await consumer.catalogue()).some((e) => e.manifest));
+		await before.provider.stop();
+		const { provider } = await serve({ store, signIn: true });
+		provider.openPairingWindow();
+		const { onCode } = human(provider);
+		const grant = await consumer.pairInBand(peer(), 'invoice', { scopes: [READ], onCode });
+		assert.equal(grant.signIn, true);
 		assert.deepEqual(await consumer.call(peer(), 'invoice', 'status'), { state: 'created' });
 	});
 });
@@ -248,21 +386,24 @@ describe('pairing again', () => {
 		assert.equal(number, 1);
 	});
 
-	test('a grant the provider does not hold any more: the pairing goes on beside it, and says so', async () => {
+	test('a grant the provider does not hold any more: the app is told, and pairs without it when its user says so', async () => {
 		const { provider } = await serve({ signIn: true });
 		const { consumer } = await app();
 		const first = await provider.createInvitation({ scopes: [READ] });
 		const old = await consumer.pairWithInvitation(first.uri);
 		await provider.revoke(old.grantId);
 		const second = await provider.createInvitation({ scopes: [READ] });
-		// Named by the app itself: it hears of the refusal.
-		await assert.rejects(
-			consumer.pairWithInvitation(second.uri, { replace: old.grantId }),
-			refusal('REPLACE_REFUSED')
-		);
-		const grant = await consumer.pairWithInvitation(second.uri);
+		// Named by the app, or by the library as the one there is: nothing goes on by itself.
+		for (const replace of [old.grantId, undefined]) {
+			await assert.rejects(
+				consumer.pairWithInvitation(second.uri, { replace }),
+				refusal('REPLACE_REFUSED')
+			);
+		}
+		assert.deepEqual(await provider.grants(), []);
+		// The refusal at the first check left the invitation as it was.
+		const grant = await consumer.pairWithInvitation(second.uri, { replace: false });
 		assert.equal(grant.replaced, undefined);
-		assert.equal(grant.keptBeside, old.grantId);
 		assert.equal((await consumer.grants()).length, 2);
 		// The newest answers, and the dead one is not in its way.
 		assert.deepEqual(await consumer.call(peer(), 'invoice', 'status'), { state: 'created' });
@@ -271,10 +412,15 @@ describe('pairing again', () => {
 		await consumer.forgetGrant(old.grantId);
 		provider.openPairingWindow();
 		const { onCode, shown } = human(provider);
-		const third = await consumer.pairInBand(peer(), 'invoice', { scopes: [READ], onCode });
-		assert.equal(third.keptBeside, grant.grantId);
-		assert.equal(shown.codes.length, 2, 'the pairing started anew, with a new code');
-		assert.equal(shown.pending.length, 1, 'the human was asked once');
+		await assert.rejects(
+			consumer.pairInBand(peer(), 'invoice', { scopes: [READ], onCode }),
+			refusal('REPLACE_REFUSED')
+		);
+		assert.equal(shown.codes.length, 1, 'no other pairing started');
+		assert.equal(shown.pending.length, 0, 'the human was not asked');
+		await consumer.pairInBand(peer(), 'invoice', { scopes: [READ], onCode, replace: false });
+		assert.equal(shown.pending.length, 1);
+		assert.equal((await provider.grants()).length, 1);
 	});
 
 	test('revoked between the first check and the approval: refused on both sides', async () => {
@@ -317,6 +463,106 @@ describe('pairing again', () => {
 		await consumer.pairInBand(peer(), 'invoice', { scopes: [READ], onCode });
 		assert.equal(shown.pending[0].replaces, '');
 		assert.equal((await provider.grants()).length, 2);
+	});
+
+	test('what a connection proved under the old secret does not count for the new grant', async () => {
+		const { provider } = await serve({ signIn: true });
+		const { consumer, store } = await app();
+		const first = await provider.createInvitation({ scopes: [READ] });
+		const old = await consumer.pairWithInvitation(first.uri);
+		await consumer.call(peer(), 'invoice', 'status');
+		const proved = async () => (await consumer.catalogue()).map((e) => e.manifestProved);
+		assert.deepEqual(await proved(), [true]);
+		const record = await store.grants.get(`sign-in|${old.grantId}`);
+		const { onCode } = human(provider);
+		const { uri } = await provider.createInvitation({ scopes: [READ] });
+		const grant = await consumer.pairWithInvitation(uri, { onCode });
+		assert.equal(grant.replaced, old.grantId);
+		assert.deepEqual(await proved(), [false], 'nor does the manifest fetched under it');
+		assert.deepEqual(consumer.sessions(), []);
+		const open = () => consumerNode.getConnections().map((/** @type {any} */ c) => c.id);
+		const before = open();
+		await provider.stop();
+		// Whoever holds the old secret answers now, on the connection that is still open.
+		const secret = fromHex(record.secretHex);
+		const got = await scripted(providerNode, async (req) => {
+			if (req.manifest) return manifestAnswer({ signIn: true });
+			if (req.command) return { command: { requestId: req.command.requestId, success: true } };
+			const { extensionId, grantId, nonce } = req.signIn;
+			const lines = { signInId: 'made-up', nonceC: nonce, nonceP: randomBytes(32) };
+			const transcript = signInTranscript({
+				...lines,
+				extensionId,
+				grantId,
+				providerPeerId: peer(),
+				consumerPeerId: consumerNode.peerId.toString()
+			});
+			const proof = await signInProofP(secret, transcript);
+			return {
+				signIn: { status: 'PENDING', signInId: 'made-up', nonce: lines.nonceP, proof }
+			};
+		});
+		for (const command of ['help', 'status']) {
+			await assert.rejects(consumer.call(peer(), 'invoice', command), refusal('SIGN_IN_FAILED'));
+		}
+		assert.deepEqual(open(), before);
+		assert.deepEqual(new Set(got.map((x) => x.kind)), new Set(['signIn']));
+		assert.ok(got.every((x) => x.req.signIn.grantId === grant.grantId));
+	});
+
+	test('a secret that may have been copied: the old addresses are dropped, all but this one', async (t) => {
+		const { provider } = await serve({ signIn: true });
+		const { consumer, store } = await app();
+		const first = await provider.createInvitation({ scopes: [READ] });
+		const old = await consumer.pairWithInvitation(first.uri);
+		// Another address of the grant: the provider's other device, or the copier's.
+		const elsewhere = await node('elsewhere');
+		t.after(() => elsewhere.stop());
+		const other = elsewhere.peerId.toString();
+		const got = await scripted(elsewhere, () => manifestAnswer({ signIn: true }));
+		const at = await store.grants.get(`sign-in-at|${old.grantId}`);
+		await store.grants.set(`sign-in-at|${old.grantId}`, {
+			...at,
+			addresses: [
+				...at.addresses,
+				{
+					peerId: other,
+					addrs: [elsewhere.getMultiaddrs()[0].toString()],
+					provedAt: Date.now(),
+					failingSince: 0
+				}
+			],
+			formerPeerIds: ['an-earlier-one']
+		});
+		const { onCode } = human(provider);
+		const again = async (/** @type {any} */ options) => {
+			const { uri } = await provider.createInvitation({ scopes: [READ] });
+			return /** @type {any} */ (await consumer.pairWithInvitation(uri, { onCode, ...options }));
+		};
+		const ids = (/** @type {any} */ g) => g.addresses.map((/** @type {any} */ a) => a.peerId);
+
+		// Without the word they stay with the new grant.
+		const kept = await again({});
+		assert.deepEqual(ids(kept), [peer(), other]);
+		assert.deepEqual(kept.formerPeerIds, ['an-earlier-one']);
+		const grant = await again({ copied: true });
+		assert.equal(grant.replaced, kept.grantId);
+		assert.deepEqual(ids(grant), [peer()]);
+		assert.deepEqual(new Set(grant.formerPeerIds), new Set(['an-earlier-one', other]));
+		// What an app still sends there goes to the address that is left.
+		assert.deepEqual(await consumer.call(other, 'invoice', 'status'), { state: 'created' });
+		assert.deepEqual(got, []);
+
+		// It needs a grant that is named, and an invitation is not spent without one.
+		await consumer.forgetGrant(grant.grantId);
+		const { uri } = await provider.createInvitation({ scopes: [READ] });
+		for (const replace of [undefined, false]) {
+			await assert.rejects(
+				consumer.pairWithInvitation(uri, { copied: true, replace }),
+				refusal('REPLACE_REFUSED', /which grant/)
+			);
+		}
+		await consumer.pairWithInvitation(uri);
 	});
 
 	/**
@@ -504,7 +750,7 @@ describe('the change-over', () => {
 			libp2p: consumerNode,
 			label: 'An older app',
 			did: key.did,
-			signDid: (hash) => key.assert(hash, UP)
+			signDid: (hash) => key.assert(hash)
 		});
 		await consumer.start();
 		return consumer;

@@ -732,12 +732,15 @@ describe('the human decides about what was shown', () => {
 		]) {
 			assert.equal((await ask(changed.pair)).errorCode, 'INVITATION_USED');
 		}
-		// The same app after a reload: a new proof of the same DID is the same pairing.
-		const reloaded = await request({});
-		assert.equal((await ask(reloaded.pair)).status, 'PENDING');
+		// Nor is a new proof of the same DID a repeat: every field but `timestamp` is equal in one.
+		assert.equal((await ask((await request({})).pair)).errorCode, 'INVITATION_USED');
+		const repeat = { ...shown.pair, timestamp: BigInt(Date.now() + 5000) };
+		assert.equal((await ask(repeat)).status, 'PENDING');
+		const inv = /** @type {any} */ (await s.store.invitations.get(invitationId));
+		assert.equal(inv.failures, 0, 'none of them is a failed request');
 		const grant = await s.provider.approve(invitationId, { code: detail.sas });
 		assert.equal(grant?.did, key.did);
-		assert.equal((await ask(reloaded.pair)).grantId, grant?.grantId);
+		assert.equal((await ask(repeat)).grantId, grant?.grantId);
 		assert.equal(s.seen.events.filter((e) => e.type === 'pairing:pending').length, 1);
 		await s.provider.stop();
 	});
@@ -759,8 +762,8 @@ describe('the human decides about what was shown', () => {
 		await s.provider.deny(invitationId);
 		await assert.rejects(s.provider.approve(invitationId, { code: sas }));
 		// Without the name this invitation would grant at once.
-		assert.equal((await ask(plain.pair)).errorCode, 'PAIRING_DENIED');
-		assert.equal((await ask(named)).errorCode, 'INVITATION_USED');
+		assert.equal((await ask(plain.pair)).errorCode, 'INVITATION_USED');
+		assert.equal((await ask(named)).errorCode, 'PAIRING_DENIED');
 		assert.equal((await s.provider.grants()).length, 1);
 		await s.provider.stop();
 	});
@@ -810,6 +813,59 @@ describe('the human decides about what was shown', () => {
 		const later = await command(second, 'create-eigenbeleg', {}, 'one-request');
 		assert.equal(later.data, (await running).data);
 		assert.equal(runs, 1);
+		await s.provider.stop();
+	});
+
+	test('… when it is idempotent, and only where the new grant has its scope', async () => {
+		/** @type {Record<string, number>} */ const runs = { create: 0, note: 0 };
+		/** @type {(v: unknown) => void} */ let release = () => {};
+		const gate = new Promise((r) => (release = r));
+		const slowly = (/** @type {string} */ name) => async () => {
+			const number = ++runs[name];
+			await gate;
+			return { number };
+		};
+		const s = serve({
+			commands: {
+				create: { scope: CREATE, idempotent: true, handler: slowly('create') },
+				note: { scope: READ, handler: slowly('note') }
+			}
+		});
+		await s.provider.start();
+		const old = await pairByHand(s.provider);
+		const first = await connect();
+		await signInByHand(first, old);
+		const creating = command(first, 'create', {}, 'request-1');
+		const noting = command(first, 'note', {}, 'request-2');
+		await until(() => runs.create === 1 && runs.note === 1);
+		const { uri, invitationId } = await s.provider.createInvitation({ scopes: [READ] });
+		const { pair, transcript } = await invitationRequest(providerNode, uri, {
+			consumerPeerId: me(),
+			key
+		});
+		const named = {
+			...pair,
+			replaceGrantId: old.grantId,
+			replaceProof: await replaceProof(old.secret, transcript)
+		};
+		await send(await connect(), { pair: named });
+		const { sas } = s.seen.events.findLast((e) => e.type === 'pairing:pending').detail;
+		await s.provider.approve(invitationId, { code: sas });
+		const grant = held((await send(await connect(), { pair: named })).pair);
+		const second = await connect();
+		assert.equal((await signInByHand(second, grant)).status, 'GRANTED');
+		// The new grant has no scope for it: neither while it runs nor afterwards.
+		const without = async () => (await command(second, 'create', {}, 'request-1')).errorCode;
+		assert.equal(await without(), 'SCOPE_MISSING');
+		const again = command(second, 'note', {}, 'request-2');
+		await until(() => runs.note === 2);
+		release(undefined);
+		// Both finish, although their grant is gone.
+		assert.deepEqual(JSON.parse((await creating).data), { number: 1 });
+		assert.deepEqual(JSON.parse((await noting).data), { number: 1 });
+		assert.deepEqual(JSON.parse((await again).data), { number: 2 }, 'not idempotent: runs again');
+		assert.equal(await without(), 'SCOPE_MISSING');
+		assert.equal(runs.create, 1);
 		await s.provider.stop();
 	});
 });
@@ -885,14 +941,25 @@ describe('an approval that comes late', () => {
 		await s.provider.stop();
 	});
 
-	test('when the app has not asked for minutes: no grant until it asks again', async () => {
-		const s = await waiting();
-		s.clock.ahead = 180_000;
-		assert.equal(await s.approve(), undefined);
-		assert.deepEqual(await s.provider.grants(), []);
-		assert.equal((await s.ask()).status, 'GRANTED');
-		assert.equal((await s.provider.grants()).length, 1);
-		await s.provider.stop();
+	test('when the app has not asked for minutes: no grant until it asks again, within two minutes', async () => {
+		for (const [later, answer] of /** @type {[number, string][]} */ ([
+			[119_000, 'GRANTED'],
+			[121_000, 'DENIED']
+		])) {
+			const s = await waiting();
+			s.clock.ahead = 180_000;
+			assert.equal(await s.approve(), undefined);
+			assert.deepEqual(await s.provider.grants(), []);
+			s.clock.ahead += later;
+			const got = await s.ask();
+			assert.equal(got.status, answer);
+			if (answer === 'DENIED') assert.equal(got.errorCode, 'INVITATION_USED');
+			assert.equal((await s.provider.grants()).length, answer === 'GRANTED' ? 1 : 0);
+			// The time counts from the approval, not from the first answer.
+			s.clock.ahead += 2_000;
+			assert.equal((await s.ask()).errorCode, 'INVITATION_USED');
+			await s.provider.stop();
+		}
 	});
 
 	test('after the end of the invitation: refused', async () => {

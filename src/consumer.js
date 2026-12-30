@@ -14,7 +14,7 @@ import { multiaddr } from '@multiformats/multiaddr';
 import { pbStream } from '@libp2p/utils';
 
 import { NotSent, createSignIn, hasSecret, shownGrant } from './consumer-sign-in.js';
-import { fromHex, randomBytes, sha256, toBase64url, toHex } from './crypto.js';
+import { fromHex, randomBytes, toBase64url, toHex } from './crypto.js';
 import { canonicalDidKey } from './did.js';
 import { parseInvitation, parseProviderInput } from './links.js';
 import { ext } from './pb/messages.js';
@@ -35,6 +35,7 @@ import { provesReplaced } from './sign-in.js';
 import { createStatements } from './statements.js';
 import { memoryStore } from './store.js';
 import {
+	inBandCommitment,
 	inBandTranscript,
 	invitationTranscript,
 	pairingProof,
@@ -118,9 +119,9 @@ function resultOf(c) {
 
 /**
  * @typedef {ConsumerGrant & { replaced?: string, keptBeside?: string }} Paired the grant of a
- *   pairing. `replaced`: the grantId it took the place of. `keptBeside`: a grant that was named or
- *   would have been, and that the provider did not take over: both stand now, and the app tells
- *   its user that this is another pairing, not the old one renewed (ucep-auth.md §5.3).
+ *   pairing. `replaced`: the grantId it took the place of. `keptBeside`: a grant that was named, and
+ *   that the provider granted without proving it back: both stand now, and the app tells its user
+ *   that this is another pairing, not the old one renewed (ucep-auth.md §5.3).
  */
 
 /**
@@ -131,7 +132,8 @@ function resultOf(c) {
  *   Ed25519 or a P-256 key; a P-256 key spelled with the uncompressed point is bound in the
  *   compressed spelling (`canonicalDidKey`)
  * @param {(transcriptHash: Uint8Array) => Promise<import('./did.js').DidProof>} [init.signDid] proves `did`
- *   in a pairing
+ *   in a pairing. A consumer that can sign in asks its passkey with `userVerification: 'required'`
+ *   here too: a provider that offers sign-in takes no other proof (§9)
  * @param {(hash: Uint8Array, info: import('./statements.js').StatementInfo) => Promise<import('./did.js').DidProof>} [init.signStatement]
  *   signs a statement with the key of `did` (ucep-auth.md §6.2): `hash` is what is signed. With a
  *   passkey it is the challenge of an assertion with `userVerification: 'required'`. It is asked
@@ -871,9 +873,10 @@ export function createConsumer({
 	 * @param {StoredSignInGrant | null} g.named
 	 * @param {Uint8Array} g.transcript
 	 * @param {string[]} [g.addrs]
+	 * @param {boolean} [g.copied] the secret of `named` may have been copied (§5.3)
 	 * @returns {Promise<Paired>}
 	 */
-	async function keep({ peer, extensionId, p, offered, named, transcript, addrs = [] }) {
+	async function keep({ peer, extensionId, p, offered, named, transcript, addrs = [], copied }) {
 		const secret = p.grantSecret;
 		if (!secret?.length && !offered && !(await signing.heldFor(peer, extensionId)).length) {
 			return keepGrant(peer, extensionId, p);
@@ -895,9 +898,11 @@ export function createConsumer({
 		const at = now();
 		// The addresses of the grant it replaces stay with it, the former ones too. They were its
 		// provider's, and at an address this consumer knows nothing is sent before the peer there
-		// proved the grant.
-		const others = replaced ? named.addresses.filter((a) => a.peerId !== peer) : [];
+		// proved the grant. Where the old secret may have been copied, one of them may be the
+		// copier's: then all but this one become former ones.
+		const old = replaced ? named.addresses.filter((a) => a.peerId !== peer) : [];
 		const before = replaced ? named.addresses.find((a) => a.peerId === peer) : undefined;
+		const former = replaced ? named.formerPeerIds.filter((x) => x !== peer) : [];
 		/** @type {StoredSignInGrant} */
 		const g = {
 			signIn: true,
@@ -915,25 +920,69 @@ export function createConsumer({
 					provedAt: at,
 					failingSince: 0
 				},
-				...others
+				...(copied ? [] : old)
 			],
-			formerPeerIds: replaced ? named.formerPeerIds.filter((x) => x !== peer) : [],
+			formerPeerIds: copied ? [...new Set([...former, ...old.map((a) => a.peerId)])] : former,
 			createdAt: at,
 			secretHex: toHex(secret)
 		};
 		await signing.add(g);
 		// Only what proves the old secret back ends the old record (§5.3).
-		if (replaced) await signing.drop(named.grantId);
+		if (replaced) {
+			await signing.drop(named.grantId);
+			await unproved(extensionId, [peer, ...former, ...old.map((a) => a.peerId)]);
+		}
 		// A grant of the old kind is revoked by a provider that offers sign-in (§6.1).
 		await grants.delete(grantKey(peer, extensionId));
 		return {
 			.../** @type {SignInGrant} */ (shownGrant(g)),
-			...(named ? (replaced ? { replaced: named.grantId } : beside(named)) : {})
+			...(named ? (replaced ? { replaced: named.grantId } : { keptBeside: named.grantId }) : {})
 		};
 	}
 
-	/** @param {StoredSignInGrant} g */
-	const beside = (g) => ({ keptBeside: g.grantId });
+	/**
+	 * What a peer proved under a secret that was replaced does not count any more (§5.3): the
+	 * manifests it was the provider for are fetched again, once the new grant is proved there.
+	 *
+	 * @param {string} extensionId @param {string[]} peers
+	 */
+	async function unproved(extensionId, peers) {
+		for (const e of await catalogue.values()) {
+			if (e.extensionId !== extensionId || !e.manifestProved || !peers.includes(e.peerId)) continue;
+			await catalogue.set(key(e.peerId, e.protocol), { ...e, manifestProved: false });
+		}
+	}
+
+	/**
+	 * Step 1 of an in-band pairing (ucep-auth.md §5.2). Which commitment holds follows from `signIn` in
+	 * the manifest, so that is fetched right before, on the connection of the pairing: one from
+	 * earlier may be out of date, also after the user was asked for a statement in between.
+	 *
+	 * @param {string} peer @param {string} protocol
+	 * @param {boolean} offered what the commitment was made for
+	 * @param {any} request
+	 */
+	async function commit(peer, protocol, offered, request) {
+		// It commits to `nonceC` alone; a provider that offers sign-in refuses it before that.
+		if (!canSignIn) return exchange(peer, protocol, request);
+		for (let last = false; ; last = true) {
+			const connection = await connect(peer, [], AbortSignal.timeout(TIMEOUTS.answer));
+			try {
+				const manifest = await fetchManifest(peer, protocol, connection);
+				if (Boolean(manifest.signIn) !== offered) {
+					throw new UcepError(
+						'PAIRING_DISABLED',
+						'the provider began or stopped to offer sign-in just now: pair again'
+					);
+				}
+				return await exchangeOn(connection, protocol, request);
+			} catch (error) {
+				// Nothing was sent there: once more, on the connection there is then.
+				if (!(error instanceof NotSent)) throw error;
+				if (last) throw error.cause;
+			}
+		}
+	}
 
 	/**
 	 * Pair in-band (ucep-auth.md §5.2). Show the code `onCode` receives,
@@ -943,30 +992,25 @@ export function createConsumer({
 	 * @param {string} extensionId
 	 * @param {{ scopes: string[], onCode: (sas: string) => void, timeoutMs?: number, replace?: string | false }} options
 	 *   `replace`: as with an invitation, but a grant is named only at the PeerId at which it was
-	 *   paired; elsewhere it takes an invitation (§5.3). When the provider refuses a grant the
-	 *   app did not choose itself, the pairing starts anew without it, and `onCode` is called
-	 *   again, with the code that counts.
+	 *   paired; elsewhere it takes an invitation (§5.3). After a pairing that failed this starts no
+	 *   other one: the app's user does (§5.2 step 3).
 	 * @returns {Promise<Paired>}
 	 */
 	async function pairInBand(peer, extensionId, { scopes, onCode, timeoutMs = 120_000, replace }) {
 		const bound = boundDid();
 		const protocol = await protocolOf(peer, extensionId);
 		// What the provider says now: it may have begun to offer sign-in since it was met.
-		const manifest = canSignIn
-			? await fetchManifest(peer, protocol).catch(
-					async () => (await catalogue.get(key(peer, protocol)))?.manifest ?? null
-				)
-			: null;
+		const manifest = canSignIn ? await fetchManifest(peer, protocol) : null;
 		const offered = await offersSignIn(peer, extensionId, manifest);
 		const named = await grantToReplace(peer, extensionId, replace, { inBand: true, offered });
 		const nonceC = randomBytes(32);
 		const first = pairResult(
-			await exchange(peer, protocol, {
+			await commit(peer, protocol, offered, {
 				pair: {
 					extensionId,
 					scopes,
 					label,
-					commitment: await sha256(nonceC),
+					commitment: await inBandCommitment({ nonceC, did: bound, signIn: offered }),
 					timestamp: BigInt(now()),
 					signIn: canSignIn
 				}
@@ -1002,30 +1046,8 @@ export function createConsumer({
 			}
 		};
 		onCode(shortAuthString(hash));
-		let waits = false;
-		try {
-			const p = await decided(peer, protocol, reveal, {
-				timeoutMs,
-				repeat: offered,
-				onPending: () => (waits = true)
-			});
-			return await keep({ peer, extensionId, p, offered, named, transcript });
-		} catch (error) {
-			const goOn =
-				error instanceof UcepError &&
-				error.code === 'REPLACE_REFUSED' &&
-				named &&
-				replace === undefined &&
-				!waits;
-			if (!goOn) throw error;
-			const paired = await pairInBand(peer, extensionId, {
-				scopes,
-				onCode,
-				timeoutMs,
-				replace: false
-			});
-			return { ...paired, ...beside(named) };
-		}
+		const p = await decided(peer, protocol, reveal, { timeoutMs, repeat: offered });
+		return keep({ peer, extensionId, p, offered, named, transcript });
 	}
 
 	return {
@@ -1187,15 +1209,21 @@ export function createConsumer({
 		 * statement and for the binding (§6.4).
 		 *
 		 * @param {string} text the invitation URI or link
-		 * @param {{ scopes?: string[], onCode?: (sas: string) => void, timeoutMs?: number, replace?: string | false }} [options]
+		 * @param {{ scopes?: string[], onCode?: (sas: string) => void, timeoutMs?: number, replace?: string | false, copied?: boolean }} [options]
 		 *   `replace`: the `grantId` of a grant to sign in to that this pairing takes the place of
 		 *   (§5.3), for more scopes, a later expiry or a new secret; the provider's human confirms
-		 *   it. Without it: the one such grant this consumer holds for the invitation's PeerId, and
-		 *   when the provider does not hold it any more, the pairing goes on without it
-		 *   (`keptBeside`). `false`: name none.
+		 *   it. Without it: the one such grant this consumer holds for the invitation's PeerId.
+		 *   `false`: name none. When the provider refuses the named grant this throws
+		 *   `REPLACE_REFUSED`, and the app may offer its user to pair without it.
+		 *   `copied`: the secret of the grant this pairing replaces may have been copied, and one of
+		 *   its addresses may be the copier's. Nothing is sent to them any more: the new grant keeps
+		 *   the invitation's PeerId alone, and `addGrantAddress` adds another one again (§5.3)
 		 * @returns {Promise<Paired>}
 		 */
-		async pairWithInvitation(text, { scopes, onCode, timeoutMs = 120_000, replace } = {}) {
+		async pairWithInvitation(
+			text,
+			{ scopes, onCode, timeoutMs = 120_000, replace, copied = false } = {}
+		) {
 			const inv = parseInvitation(text);
 			if (Math.floor(now() / 1000) > inv.expiresAt) throw new UcepError('INVITATION_EXPIRED');
 			const bound = boundDid();
@@ -1218,6 +1246,9 @@ export function createConsumer({
 			}
 			const offered = await offersSignIn(peer, extensionId, manifest);
 			const named = await grantToReplace(peer, extensionId, replace, { inBand: false, offered });
+			if (copied && !named) {
+				throw new UcepError('REPLACE_REFUSED', 'say in `replace` which grant may have been copied');
+			}
 			const transcript = invitationTranscript({
 				extensionId,
 				invitationId: inv.invitationId,
@@ -1236,7 +1267,8 @@ export function createConsumer({
 				did: bound,
 				didProof: bound && signDid ? await signDid(hash) : undefined,
 				timestamp: BigInt(now()),
-				signIn: canSignIn
+				signIn: canSignIn,
+				...(await replaceFields(named, transcript))
 			};
 			let told = false;
 			const options = {
@@ -1247,29 +1279,9 @@ export function createConsumer({
 					told = true;
 				}
 			};
-			const kept = { peer, extensionId, offered, transcript, addrs: inv.addrs };
-			try {
-				const p = await decided(
-					peer,
-					protocol,
-					{ pair: { ...pair, ...(await replaceFields(named, transcript)) } },
-					options
-				);
-				return await keep({ ...kept, p, named });
-			} catch (error) {
-				// Refused at the first check: the invitation is as it was, and the grant that the
-				// app did not choose itself is not at the provider any more (§5.3, "After a
-				// refusal").
-				const goOn =
-					error instanceof UcepError &&
-					error.code === 'REPLACE_REFUSED' &&
-					named &&
-					replace === undefined &&
-					!told;
-				if (!goOn) throw error;
-				const p = await decided(peer, protocol, { pair }, options);
-				return { ...(await keep({ ...kept, p, named: null })), ...beside(named) };
-			}
+			const p = await decided(peer, protocol, { pair }, options);
+			const { addrs } = inv;
+			return keep({ peer, extensionId, p, offered, named, transcript, addrs, copied });
 		},
 
 		pairInBand,
