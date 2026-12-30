@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 // The consumer: discovers extensions through identify, keeps a catalogue
 // with online status, calls commands, and pairs (ucep.md §4, §7;
-// ucep-auth.md §5).
+// ucep-auth.md §5). With a grant that has a secret it signs in on every
+// connection it uses (ucep-auth.md §6.3 to §6.5; consumer-sign-in.js).
 //
 //   const consumer = createConsumer({ libp2p, label: 'Belege, Laptop' })
 //   await consumer.start()
@@ -12,26 +13,32 @@ import { peerIdFromString } from '@libp2p/peer-id';
 import { multiaddr } from '@multiformats/multiaddr';
 import { pbStream } from '@libp2p/utils';
 
-import { randomBytes, sha256, toBase64url } from './crypto.js';
+import { NotSent, createSignIn, hasSecret, shownGrant } from './consumer-sign-in.js';
+import { fromHex, randomBytes, sha256, toBase64url, toHex } from './crypto.js';
 import { canonicalDidKey } from './did.js';
 import { parseInvitation, parseProviderInput } from './links.js';
 import { ext } from './pb/messages.js';
 import {
 	LIMITS,
+	PAIRING_SINCE,
 	TIMEOUTS,
-	UCEP_VERSION,
 	UcepError,
 	compatible,
+	errorCodeOf,
+	isId,
 	isLimited,
 	ownLimits,
 	parseProtocolId,
 	statedLimits
 } from './protocol.js';
+import { provesReplaced } from './sign-in.js';
+import { createStatements } from './statements.js';
 import { memoryStore } from './store.js';
 import {
 	inBandTranscript,
 	invitationTranscript,
 	pairingProof,
+	replaceProof,
 	shortAuthString,
 	transcriptHash
 } from './transcript.js';
@@ -43,6 +50,10 @@ const CHECK_INTERVAL_MS = 60_000;
  * libp2p opens a new relayed connection for every dial otherwise.
  */
 const UPGRADE_INTERVAL_MS = 60_000;
+/** How often the request of a pairing is repeated when its answer was lost (ucep-auth.md §2.1). */
+const LOST_ANSWERS = 5;
+/** What `withProvider` is told when the connection holds no session, although it signed in. */
+const AGAIN = Symbol('again');
 
 /**
  * What a failed command's `data` says besides the code: the JSON as sent, or nothing when there
@@ -60,24 +71,56 @@ function dataOf(text) {
 }
 
 /**
+ * The result of a command, or its error.
+ *
+ * @param {any} c the CommandResponse
+ */
+function resultOf(c) {
+	if (!c.success) {
+		const code = errorCodeOf(c.errorCode);
+		throw new UcepError(code, c.error || code, { data: dataOf(c.data) });
+	}
+	return c.data === undefined ? undefined : JSON.parse(c.data);
+}
+
+/**
  * @typedef {object} CatalogueEntry one extension on one provider (ucep.md §4.1)
  * @property {string} peerId
  * @property {string} protocol
  * @property {string} extensionId
  * @property {string} version
  * @property {any | null} manifest
+ * @property {boolean} [manifestProved] the manifest came over a connection on which the provider had
+ *   proved a grant this consumer holds. Without it a manifest is what some peer at this address
+ *   says, and at the address of a grant with a secret no reason for anything (ucep-auth.md §6.3)
  * @property {'online' | 'withdrawn' | 'offline' | 'unknown'} status
  * @property {number} firstSeen
  * @property {number} lastSeen
  */
 
 /**
- * @typedef {object} ConsumerGrant what the consumer keeps of a pairing
+ * @typedef {object} PeerGrant a grant of a provider that does not offer sign-in: it belongs to this
+ *   node's PeerId and is lost with it. For the change-over only (ucep-auth.md §6)
  * @property {string} providerPeerId
  * @property {string} extensionId
  * @property {string} grantId
  * @property {string[]} scopes
  * @property {number} expiresAt
+ */
+
+/** @typedef {import('./consumer-sign-in.js').SignInGrant} SignInGrant */
+/** @typedef {import('./consumer-sign-in.js').StoredSignInGrant} StoredSignInGrant */
+
+/**
+ * @typedef {PeerGrant | SignInGrant} ConsumerGrant what the consumer keeps of a pairing, as the app
+ *   sees it. A grant to sign in to has `signIn: true`; its secret stays in the store.
+ */
+
+/**
+ * @typedef {ConsumerGrant & { replaced?: string, keptBeside?: string }} Paired the grant of a
+ *   pairing. `replaced`: the grantId it took the place of. `keptBeside`: a grant that was named or
+ *   would have been, and that the provider did not take over: both stand now, and the app tells
+ *   its user that this is another pairing, not the old one renewed (ucep-auth.md §5.3).
  */
 
 /**
@@ -88,7 +131,21 @@ function dataOf(text) {
  *   Ed25519 or a P-256 key; a P-256 key spelled with the uncompressed point is bound in the
  *   compressed spelling (`canonicalDidKey`)
  * @param {(transcriptHash: Uint8Array) => Promise<import('./did.js').DidProof>} [init.signDid] proves `did`
- * @param {{ grants?: import('./store.js').KeyValue<ConsumerGrant>, catalogue?: import('./store.js').KeyValue<CatalogueEntry> }} [init.store]
+ *   in a pairing
+ * @param {(hash: Uint8Array, info: import('./statements.js').StatementInfo) => Promise<import('./did.js').DidProof>} [init.signStatement]
+ *   signs a statement with the key of `did` (ucep-auth.md §6.2): `hash` is what is signed. With a
+ *   passkey it is the challenge of an assertion with `userVerification: 'required'`. It is asked
+ *   once per PeerId and day, only within a call the app made, and calls at the same time share
+ *   the answer. With `did` and `signDid` it makes this a consumer that can sign in; without it a
+ *   provider that offers sign-in refuses the pairing.
+ * @param {number} [init.statementSeconds] how long a statement lasts: at most, and without it,
+ *   86 400 (24 hours)
+ * @param {{ grants?: import('./store.js').KeyValue<PeerGrant | StoredSignInGrant>, catalogue?: import('./store.js').KeyValue<CatalogueEntry>, statements?: import('./store.js').KeyValue<import('./statements.js').StoredStatement> }} [init.store]
+ *   `grants` holds secrets: encrypt it, and share it between devices of one user at most.
+ *   `statements` belongs to this device and must never be shared; without it a statement lasts as
+ *   long as this object, and it is of use after a reload only when the libp2p key is kept too
+ * @param {number} [init.signInPauseMs] the pause before a sign-in that broke off is started again;
+ *   it doubles each time
  * @param {() => number} [init.now]
  * @param {Partial<import('./protocol.js').MessageLimits>} [init.limits] the most this consumer
  *   sends and reads; a call uses min(these, what the provider's manifest states), and the
@@ -99,13 +156,18 @@ export function createConsumer({
 	label = '',
 	did = '',
 	signDid,
+	signStatement,
+	statementSeconds,
 	store = {},
+	signInPauseMs = 500,
 	now = () => Date.now(),
 	limits: wanted
 }) {
 	const own = ownLimits(wanted);
-	/** @type {import('./store.js').KeyValue<ConsumerGrant>} */
+	/** @type {import('./store.js').KeyValue<any>} */
 	const grants = store.grants ?? memoryStore();
+	/** Whether this consumer can sign in: what `PairRequest.signIn` says (ucep-auth.md §6.1). */
+	const canSignIn = Boolean(did && signDid && signStatement);
 	/** @type {import('./store.js').KeyValue<CatalogueEntry>} */
 	const catalogue = store.catalogue ?? memoryStore();
 	/** @type {Map<string, number>} last online check per peer */
@@ -170,19 +232,13 @@ export function createConsumer({
 	}
 
 	/**
-	 * One request, one response (ucep.md §5).
+	 * How large a request is. Too large is said here, before anything is sent: a provider would only
+	 * reset the stream (ucep.md §11.1).
 	 *
-	 * @param {string | import('@libp2p/interface').PeerId} peer
-	 * @param {string} protocol
 	 * @param {any} request
-	 * @param {{ signal?: AbortSignal, addrs?: string[], limits?: import('./protocol.js').MessageLimits }} [options]
-	 *   `limits`: what this exchange may send and read off a limited connection; without it the defaults
+	 * @param {import('./protocol.js').MessageLimits} allowed
 	 */
-	async function exchange(peer, protocol, request, { signal, addrs = [], limits } = {}) {
-		const id = typeof peer === 'string' ? peerIdFromString(peer) : peer;
-		const allowed = limits ?? { request: LIMITS.request, response: own.response };
-		// Too large is said here, before anything is sent: a provider would
-		// only reset the stream (ucep.md §11.1).
+	function sizeOf(request, allowed) {
 		const size = ext.Request.encode(request).length;
 		if (size > allowed.request) {
 			throw new UcepError('TOO_LARGE', `request of ${size} bytes, at most ${allowed.request}`, {
@@ -190,6 +246,89 @@ export function createConsumer({
 				part: 'request'
 			});
 		}
+		return size;
+	}
+
+	const needsDirect = () =>
+		new UcepError('TOO_LARGE', 'open a direct connection first', {
+			limit: LIMITS.request,
+			part: 'request'
+		});
+
+	/**
+	 * @param {import('@libp2p/interface').Stream} stream
+	 * @param {any} request
+	 * @param {import('./protocol.js').MessageLimits} allowed
+	 * @param {AbortSignal} signal
+	 */
+	async function talk(stream, request, allowed, signal) {
+		try {
+			const pb = pbStream(stream, { maxDataLength: allowed.response });
+			await pb.write(request, ext.Request, { signal });
+			const response = await pb.read(ext.Response, { signal });
+			await stream.close({ signal }).catch(() => {});
+			return response;
+		} catch (error) {
+			stream.abort(error instanceof Error ? error : new Error(String(error)));
+			const name = /** @type {any} */ (error)?.name;
+			if (name === 'InvalidDataLengthError' || name === 'InvalidDataLengthLengthError') {
+				throw new UcepError('TOO_LARGE', `answer longer than ${allowed.response} bytes`, {
+					limit: allowed.response,
+					part: 'response'
+				});
+			}
+			throw error;
+		}
+	}
+
+	/**
+	 * One request, one response, on this very connection and on no other: what a sign-in needs, and
+	 * every request that runs under one (ucep-auth.md §6.4). Throws `NotSent` when no stream could
+	 * be opened on it.
+	 *
+	 * @param {import('@libp2p/interface').Connection} connection
+	 * @param {string} protocol
+	 * @param {any} request
+	 * @param {{ signal?: AbortSignal, limits?: import('./protocol.js').MessageLimits }} [options]
+	 */
+	async function exchangeOn(connection, protocol, request, { signal, limits } = {}) {
+		const allowed = limits ?? { request: LIMITS.request, response: own.response };
+		if (sizeOf(request, allowed) > LIMITS.request && isLimited(connection)) throw needsDirect();
+		const s = signal ?? AbortSignal.timeout(TIMEOUTS.answer);
+		const stream = await connection
+			.newStream(protocol, { runOnLimitedConnection: true, signal: s })
+			.catch((/** @type {unknown} */ error) => {
+				signal?.throwIfAborted();
+				throw new NotSent(error);
+			});
+		return talk(stream, request, allowed, s);
+	}
+
+	/**
+	 * One request, one response (ucep.md §5), on whatever connection there is.
+	 *
+	 * @param {string | import('@libp2p/interface').PeerId} peer
+	 * @param {string} protocol
+	 * @param {any} request
+	 * @param {{ signal?: AbortSignal, addrs?: string[], limits?: import('./protocol.js').MessageLimits }} [options]
+	 *   `limits`: what this exchange may send and read off a limited connection; without it the defaults
+	 */
+	async function exchange(peer, protocol, request, options = {}) {
+		return (await exchangeVia(peer, protocol, request, options)).response;
+	}
+
+	/**
+	 * `exchange`, and the connection it ran on.
+	 *
+	 * @param {string | import('@libp2p/interface').PeerId} peer
+	 * @param {string} protocol
+	 * @param {any} request
+	 * @param {{ signal?: AbortSignal, addrs?: string[], limits?: import('./protocol.js').MessageLimits }} options
+	 */
+	async function exchangeVia(peer, protocol, request, { signal, addrs = [], limits }) {
+		const id = typeof peer === 'string' ? peerIdFromString(peer) : peer;
+		const allowed = limits ?? { request: LIMITS.request, response: own.response };
+		const size = sizeOf(request, allowed);
 		const s = signal ?? AbortSignal.timeout(TIMEOUTS.answer);
 		const target = addrs.length ? addrs.map((a) => multiaddr(a)) : id;
 		const existing = reusable(id);
@@ -212,28 +351,34 @@ export function createConsumer({
 		const via = libp2p.getConnections(id).find((c) => c.streams?.includes(stream));
 		if (size > LIMITS.request && isLimited(via)) {
 			stream.abort(new Error('request too large for a limited connection'));
-			throw new UcepError('TOO_LARGE', 'open a direct connection first', {
-				limit: LIMITS.request,
-				part: 'request'
-			});
+			throw needsDirect();
 		}
-		try {
-			const pb = pbStream(stream, { maxDataLength: allowed.response });
-			await pb.write(request, ext.Request, { signal: s });
-			const response = await pb.read(ext.Response, { signal: s });
-			await stream.close({ signal: s }).catch(() => {});
-			return response;
-		} catch (error) {
-			stream.abort(error instanceof Error ? error : new Error(String(error)));
-			const name = /** @type {any} */ (error)?.name;
-			if (name === 'InvalidDataLengthError' || name === 'InvalidDataLengthLengthError') {
-				throw new UcepError('TOO_LARGE', `answer longer than ${allowed.response} bytes`, {
-					limit: allowed.response,
-					part: 'response'
-				});
-			}
-			throw error;
+		return { response: await talk(stream, request, allowed, s), connection: via };
+	}
+
+	/**
+	 * A connection to a peer: one that is open, or a new one. What comes back is one connection,
+	 * and the caller stays on it.
+	 *
+	 * @param {string} peer
+	 * @param {string[]} addrs where it was reached before
+	 * @param {AbortSignal} signal
+	 */
+	async function connect(peer, addrs, signal) {
+		const id = peerIdFromString(peer);
+		const open = reusable(id);
+		if (open) return open;
+		if (addrs.length) {
+			await libp2p.peerStore
+				.merge(id, { multiaddrs: addrs.map((a) => multiaddr(a)) })
+				.catch(() => {});
 		}
+		return libp2p.dial(id, { signal }).catch((/** @type {unknown} */ error) => {
+			// As in `exchangeVia`: the dial that might have come back direct did not.
+			const still = openConnection(id);
+			if (!still) throw error;
+			return still;
+		});
 	}
 
 	/** @param {string} peer @param {string[]} protocols */
@@ -301,14 +446,23 @@ export function createConsumer({
 	/**
 	 * @param {string} peer
 	 * @param {string} protocol
+	 * @param {import('@libp2p/interface').Connection} [on] ask on this connection
 	 */
-	async function fetchManifest(peer, protocol) {
-		const res = await exchange(peer, protocol, { manifest: { timestamp: BigInt(now()) } });
-		const manifest = res.manifest?.manifest;
+	async function fetchManifest(peer, protocol, on) {
+		const request = { manifest: { timestamp: BigInt(now()) } };
+		const { response, connection } = on
+			? { response: await exchangeOn(on, protocol, request), connection: on }
+			: await exchangeVia(peer, protocol, request, {});
+		const manifest = response.manifest?.manifest;
 		if (!manifest) throw new UcepError('INTERNAL', 'no manifest');
 		const entry = await catalogue.get(key(peer, protocol));
 		if (entry) {
-			await catalogue.set(key(peer, protocol), { ...entry, manifest, lastSeen: now() });
+			await catalogue.set(key(peer, protocol), {
+				...entry,
+				manifest,
+				manifestProved: Boolean(connection && signing.proved(connection, entry.extensionId)),
+				lastSeen: now()
+			});
 			changed();
 		}
 		return manifest;
@@ -350,6 +504,11 @@ export function createConsumer({
 		if (!manifest && (fetch || refresh)) {
 			manifest = await fetchManifest(peer, protocol).catch(() => null);
 		}
+		return limitsFrom(manifest);
+	}
+
+	/** @param {any} manifest @returns {import('./protocol.js').MessageLimits} */
+	function limitsFrom(manifest) {
 		const stated = statedLimits(manifest);
 		return {
 			request: Math.min(own.request, stated.request),
@@ -365,12 +524,14 @@ export function createConsumer({
 	}
 
 	/**
+	 * Keep a grant that belongs to this node's PeerId, of a provider that does not offer sign-in.
+	 *
 	 * @param {string} peer
 	 * @param {string} extensionId
 	 * @param {any} p the GRANTED PairResponse
 	 */
 	async function keepGrant(peer, extensionId, p) {
-		/** @type {ConsumerGrant} */
+		/** @type {PeerGrant} */
 		const g = {
 			providerPeerId: peer,
 			extensionId,
@@ -441,6 +602,432 @@ export function createConsumer({
 		}
 	}
 
+	// ------------------------------------------------------------ signing in (ucep-auth.md §6)
+
+	const statements = createStatements({
+		did: boundDid,
+		peerId: () => libp2p.peerId.toString(),
+		sign: signStatement,
+		store: store.statements,
+		seconds: statementSeconds,
+		now
+	});
+
+	const signing = createSignIn({
+		libp2p,
+		grants,
+		statements,
+		did: boundDid,
+		connect,
+		protocolAt: async (peer, addrs, extensionId, version) => {
+			try {
+				return await protocolOf(peer, extensionId, version);
+			} catch {
+				// Not met on this run yet: the grant's record says where it was.
+				await dialIdentified(peer, addrs);
+				return protocolOf(peer, extensionId, version);
+			}
+		},
+		send: exchangeOn,
+		emit: (type, detail) => events.dispatchEvent(new CustomEvent(type, { detail })),
+		pauseMs: signInPauseMs,
+		now
+	});
+
+	/**
+	 * Run something on a connection whose peer proved a grant with a secret, and again on another
+	 * one when nothing was sent, or when the connection turned out to hold no session.
+	 *
+	 * @template T
+	 * @param {string} peer
+	 * @param {string} extensionId
+	 * @param {{ grantId?: string, version?: string, signal?: AbortSignal }} options
+	 * @param {(at: import('./consumer-sign-in.js').At, last: boolean) => Promise<T | typeof AGAIN>} run
+	 * @returns {Promise<T>}
+	 */
+	async function withProvider(peer, extensionId, { grantId, version, signal }, run) {
+		/** @type {Map<string, unknown>} */
+		const refusals = new Map();
+		for (let attempt = 0; ; attempt++) {
+			const last = attempt + 1 >= signing.TRIES;
+			const at = await signing.reach(peer, extensionId, { grantId, version, signal, refusals });
+			try {
+				const result = await run(at, last);
+				if (result !== AGAIN) return /** @type {T} */ (result);
+			} catch (error) {
+				signal?.throwIfAborted();
+				if (error instanceof NotSent) {
+					if (last) throw error.cause;
+					await signing.pause(attempt, signal);
+				} else if (error instanceof UcepError && error.signIn?.proved === false && !last) {
+					// It proved the grant before and does not now: its other addresses, and what
+					// the store holds by now.
+					refusals.set(`${at.grant.grantId}|${at.peerId}`, error);
+				} else throw error;
+			}
+		}
+	}
+
+	/**
+	 * The manifest as the provider's word: fetched on a connection on which it proved the grant
+	 * (ucep-auth.md §6.3). Null when it cannot be had.
+	 *
+	 * @param {import('./consumer-sign-in.js').At} at
+	 * @param {{ refresh?: boolean }} [options]
+	 */
+	async function provedManifest({ peerId, protocol, connection }, { refresh = false } = {}) {
+		const entry = await catalogue.get(key(peerId, protocol));
+		if (!refresh && entry?.manifest && entry.manifestProved) return entry.manifest;
+		return fetchManifest(peerId, protocol, connection).catch(() => null);
+	}
+
+	/** @param {any} res @param {string} requestId */
+	function commandAnswer(res, requestId) {
+		const c = res.command;
+		if (!c || c.requestId !== requestId) {
+			throw new UcepError('INTERNAL', 'answer to another request');
+		}
+		return c;
+	}
+
+	/**
+	 * A command to a provider of which this consumer holds a grant with a secret: nothing of it is
+	 * sent before the peer proved the grant on this very connection, also not a public command and
+	 * whatever a manifest says; one with a scope only after signing in there (ucep-auth.md §6.3,
+	 * §6.4).
+	 *
+	 * @param {string} peer
+	 * @param {string} extensionId
+	 * @param {any} request
+	 * @param {{ grantId?: string, version?: string, signal?: AbortSignal }} options
+	 */
+	function callProved(peer, extensionId, request, options) {
+		const { command, requestId } = request.command;
+		const { signal } = options;
+		let scoped = false;
+		return withProvider(peer, extensionId, options, async (at, last) => {
+			let manifest = await provedManifest(at);
+			// Only whether to sign in at once or when the provider asks for it. On a connection
+			// that is signed in to another grant always at once: the provider would run the
+			// command under that one.
+			const { session: before } = at.state;
+			scoped ||= before !== null && before.grantId !== at.grant.grantId;
+			scoped ||= Boolean(
+				manifest?.commands?.find((/** @type {any} */ c) => c.name === command)?.scope
+			);
+			const size = ext.Request.encode(request).length;
+			if (size > limitsFrom(manifest).request && own.request > limitsFrom(manifest).request) {
+				manifest = await provedManifest(at, { refresh: true });
+			}
+			/** @type {import('./consumer-sign-in.js').ConnectionState['session']} */
+			let session = null;
+			const send = () => {
+				({ session } = at.state);
+				return exchangeOn(at.connection, at.protocol, request, {
+					limits: limitsFrom(manifest),
+					...(signal ? { signal } : {})
+				});
+			};
+			const res = await (scoped ? signing.underSession(at, signal, send) : send());
+			const answer = commandAnswer(res, requestId);
+			const code = answer.success ? '' : errorCodeOf(answer.errorCode);
+			if (code === 'PAIRING_REQUIRED' && !last) {
+				// This connection holds no session, or not any more. That answer ran nothing, so
+				// the consumer signs in and sends the same request again (§6.4).
+				if (at.state.session === session) at.state.session = null;
+				scoped = true;
+				return AGAIN;
+			}
+			if (code === 'GRANT_EXPIRED') throw signing.expired(at.grant, at.peerId);
+			return answer;
+		});
+	}
+
+	// ---------------------------------------------------------------------- pairing
+
+	/**
+	 * What this pairing meets, before it starts: whether the provider offers sign-in, and, when it
+	 * does, that this consumer can make a statement. The first statement is made here, before the
+	 * PairRequest, so that a consumer that cannot sign in finds out before it pairs (§6.4).
+	 *
+	 * @param {string} peer
+	 * @param {string} extensionId
+	 * @param {any} manifest
+	 * @returns {Promise<boolean>} whether the provider offers sign-in
+	 */
+	async function offersSignIn(peer, extensionId, manifest) {
+		if (manifest?.signIn) {
+			if (!canSignIn) {
+				throw new UcepError(
+					'PAIRING_DISABLED',
+					'this provider offers sign-in: set the options `did`, `signDid` and `signStatement`'
+				);
+			}
+			await statements.get();
+			return true;
+		}
+		// A provider that offers sign-in does not go back (§6.1). A manifest that says so at the
+		// address of a grant with a secret may be another peer's.
+		if (manifest && (await signing.heldFor(peer, extensionId)).length) {
+			throw new UcepError(
+				'PAIRING_DISABLED',
+				'this app holds a grant to sign in to at this address, and the manifest there offers no sign-in'
+			);
+		}
+		return false;
+	}
+
+	/**
+	 * The grant a pairing names, to take its place (ucep-auth.md §5.3).
+	 *
+	 * @param {string} peer
+	 * @param {string} extensionId
+	 * @param {string | false | undefined} replace the app's choice; undefined: the one grant this
+	 *   consumer holds for this address, when there is exactly one
+	 * @param {{ inBand: boolean, offered: boolean }} how in-band, a grant is named only at the PeerId
+	 *   it was paired at; `offered`: the provider offers sign-in, or it knows no grant to replace
+	 * @returns {Promise<StoredSignInGrant | null>}
+	 */
+	async function grantToReplace(peer, extensionId, replace, { inBand, offered }) {
+		if (replace === false || (replace === undefined && !offered)) return null;
+		if (!offered) {
+			throw new UcepError('REPLACE_REFUSED', 'this provider does not offer sign-in');
+		}
+		const bound = boundDid();
+		if (replace !== undefined) {
+			const g = await signing.held(replace);
+			if (!g || g.extensionId !== extensionId) {
+				throw new UcepError('REPLACE_REFUSED', 'this app holds no such grant to sign in to');
+			}
+			if (g.did !== bound) {
+				throw new UcepError('REPLACE_REFUSED', 'the grant binds another DID than this pairing');
+			}
+			if (inBand && g.pairedPeerId !== peer) {
+				throw new UcepError(
+					'REPLACE_REFUSED',
+					'at another address than the one it was paired at, a grant is named through an invitation only'
+				);
+			}
+			return g;
+		}
+		const own = (await signing.heldFor(peer, extensionId)).filter(
+			(g) => g.did === bound && (!inBand || g.pairedPeerId === peer)
+		);
+		return own.length === 1 ? own[0] : null;
+	}
+
+	/** @param {StoredSignInGrant | null} named @param {Uint8Array} transcript of this pairing */
+	const replaceFields = async (named, transcript) =>
+		named
+			? {
+					replaceGrantId: named.grantId,
+					replaceProof: await replaceProof(fromHex(named.secretHex), transcript)
+				}
+			: {};
+
+	/**
+	 * Send the PairRequest, and the same one again after each PENDING, until it is decided.
+	 *
+	 * @param {string} peer
+	 * @param {string} protocol
+	 * @param {any} request
+	 * @param {{ timeoutMs: number, repeat: boolean, onPending?: () => void }} options `repeat`: this
+	 *   provider answers a repeat of the granted request once more (§2.1), so an answer that was
+	 *   lost is asked for again
+	 * @returns {Promise<any>} the GRANTED
+	 */
+	async function decided(peer, protocol, request, { timeoutMs, repeat, onPending }) {
+		const until = now() + timeoutMs;
+		let lost = 0;
+		for (;;) {
+			/** @type {any} */ let p;
+			try {
+				p = pairResult(await exchange(peer, protocol, request));
+				lost = 0;
+			} catch (error) {
+				if (!repeat || error instanceof UcepError || ++lost > LOST_ANSWERS) throw error;
+				await wait(signInPauseMs * lost);
+				continue;
+			}
+			if (p.status === 'GRANTED') return p;
+			if (p.status !== 'PENDING') {
+				const code = errorCodeOf(p.errorCode, 'PAIRING_DENIED');
+				throw new UcepError(code, p.error || code);
+			}
+			onPending?.();
+			if (now() > until) throw new UcepError('PAIRING_UNKNOWN', 'no answer in time');
+			await wait(Number(p.retryAfterMs || 1000n));
+		}
+	}
+
+	/**
+	 * Keep what a pairing granted: a grant to sign in to when it came with a secret.
+	 *
+	 * @param {object} g
+	 * @param {string} g.peer
+	 * @param {string} g.extensionId
+	 * @param {any} g.p the GRANTED PairResponse
+	 * @param {boolean} g.offered the provider offers sign-in
+	 * @param {StoredSignInGrant | null} g.named
+	 * @param {Uint8Array} g.transcript
+	 * @param {string[]} [g.addrs]
+	 * @returns {Promise<Paired>}
+	 */
+	async function keep({ peer, extensionId, p, offered, named, transcript, addrs = [] }) {
+		const secret = p.grantSecret;
+		if (!secret?.length && !offered && !(await signing.heldFor(peer, extensionId)).length) {
+			return keepGrant(peer, extensionId, p);
+		}
+		// A GRANTED without a secret of 32 bytes is no grant here (§2.1), and neither is one that
+		// takes the id of a grant this consumer holds.
+		const taken = isId(p.grantId) && (await signing.held(p.grantId));
+		if (!canSignIn || secret?.length !== 32 || !isId(p.grantId) || taken) {
+			throw new UcepError('INTERNAL', 'the provider granted without a secret to sign in with');
+		}
+		const replaced =
+			named !== null &&
+			(await provesReplaced({
+				oldSecret: fromHex(named.secretHex),
+				transcript,
+				newGrantId: p.grantId,
+				proof: p.replacedProof
+			}));
+		const at = now();
+		// The addresses of the grant it replaces stay with it, the former ones too. They were its
+		// provider's, and at an address this consumer knows nothing is sent before the peer there
+		// proved the grant.
+		const others = replaced ? named.addresses.filter((a) => a.peerId !== peer) : [];
+		const before = replaced ? named.addresses.find((a) => a.peerId === peer) : undefined;
+		/** @type {StoredSignInGrant} */
+		const g = {
+			signIn: true,
+			grantId: p.grantId,
+			extensionId,
+			scopes: p.scopes,
+			expiresAt: Number(p.expiresAt ?? 0n),
+			did: boundDid(),
+			providerPeerId: peer,
+			pairedPeerId: peer,
+			addresses: [
+				{
+					peerId: peer,
+					addrs: [...new Set([...addrs, ...(before?.addrs ?? [])])].slice(0, 6),
+					provedAt: at,
+					failingSince: 0
+				},
+				...others
+			],
+			formerPeerIds: replaced ? named.formerPeerIds.filter((x) => x !== peer) : [],
+			createdAt: at,
+			secretHex: toHex(secret)
+		};
+		await signing.add(g);
+		// Only what proves the old secret back ends the old record (§5.3).
+		if (replaced) await signing.drop(named.grantId);
+		// A grant of the old kind is revoked by a provider that offers sign-in (§6.1).
+		await grants.delete(grantKey(peer, extensionId));
+		return {
+			.../** @type {SignInGrant} */ (shownGrant(g)),
+			...(named ? (replaced ? { replaced: named.grantId } : beside(named)) : {})
+		};
+	}
+
+	/** @param {StoredSignInGrant} g */
+	const beside = (g) => ({ keptBeside: g.grantId });
+
+	/**
+	 * Pair in-band (ucep-auth.md §5.2). Show the code `onCode` receives,
+	 * large; the provider's human compares or types it.
+	 *
+	 * @param {string} peer
+	 * @param {string} extensionId
+	 * @param {{ scopes: string[], onCode: (sas: string) => void, timeoutMs?: number, replace?: string | false }} options
+	 *   `replace`: as with an invitation, but a grant is named only at the PeerId at which it was
+	 *   paired; elsewhere it takes an invitation (§5.3). When the provider refuses a grant the
+	 *   app did not choose itself, the pairing starts anew without it, and `onCode` is called
+	 *   again, with the code that counts.
+	 * @returns {Promise<Paired>}
+	 */
+	async function pairInBand(peer, extensionId, { scopes, onCode, timeoutMs = 120_000, replace }) {
+		const bound = boundDid();
+		const protocol = await protocolOf(peer, extensionId);
+		// What the provider says now: it may have begun to offer sign-in since it was met.
+		const manifest = canSignIn
+			? await fetchManifest(peer, protocol).catch(
+					async () => (await catalogue.get(key(peer, protocol)))?.manifest ?? null
+				)
+			: null;
+		const offered = await offersSignIn(peer, extensionId, manifest);
+		const named = await grantToReplace(peer, extensionId, replace, { inBand: true, offered });
+		const nonceC = randomBytes(32);
+		const first = pairResult(
+			await exchange(peer, protocol, {
+				pair: {
+					extensionId,
+					scopes,
+					label,
+					commitment: await sha256(nonceC),
+					timestamp: BigInt(now()),
+					signIn: canSignIn
+				}
+			})
+		);
+		if (first.status !== 'PENDING' || !first.pairingId || !first.nonce?.length) {
+			const code = errorCodeOf(first.errorCode, 'PAIRING_DENIED');
+			throw new UcepError(code, first.error || code);
+		}
+		const transcript = inBandTranscript({
+			extensionId,
+			pairingId: first.pairingId,
+			providerPeerId: peer,
+			consumerPeerId: libp2p.peerId.toString(),
+			scopes,
+			did: bound,
+			nonceC,
+			nonceP: first.nonce
+		});
+		const hash = await transcriptHash(transcript);
+		const reveal = {
+			pair: {
+				extensionId,
+				pairingId: first.pairingId,
+				scopes,
+				label,
+				nonce: nonceC,
+				did: bound,
+				didProof: bound && signDid ? await signDid(hash) : undefined,
+				timestamp: BigInt(now()),
+				signIn: canSignIn,
+				...(await replaceFields(named, transcript))
+			}
+		};
+		onCode(shortAuthString(hash));
+		let waits = false;
+		try {
+			const p = await decided(peer, protocol, reveal, {
+				timeoutMs,
+				repeat: offered,
+				onPending: () => (waits = true)
+			});
+			return await keep({ peer, extensionId, p, offered, named, transcript });
+		} catch (error) {
+			const goOn =
+				error instanceof UcepError &&
+				error.code === 'REPLACE_REFUSED' &&
+				named &&
+				replace === undefined &&
+				!waits;
+			if (!goOn) throw error;
+			const paired = await pairInBand(peer, extensionId, {
+				scopes,
+				onCode,
+				timeoutMs,
+				replace: false
+			});
+			return { ...paired, ...beside(named) };
+		}
+	}
+
 	return {
 		events,
 
@@ -464,7 +1051,8 @@ export function createConsumer({
 		/** @returns {Promise<CatalogueEntry[]>} */
 		catalogue: () => catalogue.values(),
 
-		fetchManifest,
+		/** @param {string} peer @param {string} protocol */
+		fetchManifest: (peer, protocol) => fetchManifest(peer, protocol),
 
 		/** The most this consumer sends and reads, its `limits` option. */
 		limits: Object.freeze({ ...own }),
@@ -539,15 +1127,22 @@ export function createConsumer({
 		 * Call a command. Arguments as an object go as argsJson, as an array as
 		 * 0.1-style args. Throws UcepError with the provider's code.
 		 *
+		 * With a grant that has a secret for this address the consumer checks first that the peer
+		 * there proves it, and signs in on the connection the command runs on (ucep-auth.md §6.3,
+		 * §6.4). That may ask for the statement of the day, once. When the provider is not at
+		 * `peer`, the grant's other addresses are tried. What failed about it is in `error.signIn`.
+		 *
 		 * @param {string} peer
 		 * @param {string} extensionId
 		 * @param {string} command
 		 * @param {Record<string, unknown> | string[]} [args]
-		 * @param {{ requestId?: string, version?: string, signal?: AbortSignal }} [options]
-		 *   `signal`: how long this call may take; without it TIMEOUTS.answer
+		 * @param {{ requestId?: string, version?: string, signal?: AbortSignal, grantId?: string }} [options]
+		 *   `signal`: how long this call may take; without it TIMEOUTS.answer for each request.
+		 *   `grantId`: which grant to sign in to, when there are several for this address; without
+		 *   it the newest that the peer there proves
 		 */
-		async call(peer, extensionId, command, args = {}, { requestId, version, signal } = {}) {
-			const protocol = await protocolOf(peer, extensionId, version);
+		async call(peer, extensionId, command, args = {}, options = {}) {
+			const { requestId, version, signal, grantId } = options;
 			const id = requestId ?? toBase64url(randomBytes(16));
 			const request = {
 				command: {
@@ -559,6 +1154,14 @@ export function createConsumer({
 					timestamp: BigInt(now())
 				}
 			};
+			const signsIn = (await signing.heldFor(peer, extensionId, grantId)).length > 0;
+			if (grantId && !signsIn) {
+				throw new UcepError('PAIRING_REQUIRED', 'no such grant to sign in to at this address');
+			}
+			if (signsIn) {
+				return resultOf(await callProved(peer, extensionId, request, { grantId, version, signal }));
+			}
+			const protocol = await protocolOf(peer, extensionId, version);
 			// The limits come from the catalogue's manifest. It is asked for when
 			// the catalogue has none and the consumer would read more than the
 			// default, and again when the request needs more than the copy allows
@@ -572,23 +1175,27 @@ export function createConsumer({
 				limits,
 				...(signal ? { signal } : {})
 			});
-			const c = res.command;
-			if (!c || c.requestId !== id) throw new UcepError('INTERNAL', 'answer to another request');
-			if (!c.success) {
-				const code = c.errorCode && c.errorCode !== 'ERROR_UNSPECIFIED' ? c.errorCode : 'INTERNAL';
-				throw new UcepError(code, c.error || code, { data: dataOf(c.data) });
-			}
-			return c.data === undefined ? undefined : JSON.parse(c.data);
+			return resultOf(commandAnswer(res, id));
 		},
 
 		/**
 		 * Pair with an invitation (ucep-auth.md §5.1). `onCode` gets the SAS when
 		 * the provider's human confirms.
 		 *
+		 * At a provider that offers sign-in the grant comes with a secret. The first statement is
+		 * made before the PairRequest, so a passkey is asked twice around a first pairing: for the
+		 * statement and for the binding (§6.4).
+		 *
 		 * @param {string} text the invitation URI or link
-		 * @param {{ scopes?: string[], onCode?: (sas: string) => void, timeoutMs?: number }} [options]
+		 * @param {{ scopes?: string[], onCode?: (sas: string) => void, timeoutMs?: number, replace?: string | false }} [options]
+		 *   `replace`: the `grantId` of a grant to sign in to that this pairing takes the place of
+		 *   (§5.3), for more scopes, a later expiry or a new secret; the provider's human confirms
+		 *   it. Without it: the one such grant this consumer holds for the invitation's PeerId, and
+		 *   when the provider does not hold it any more, the pairing goes on without it
+		 *   (`keptBeside`). `false`: name none.
+		 * @returns {Promise<Paired>}
 		 */
-		async pairWithInvitation(text, { scopes, onCode, timeoutMs = 120_000 } = {}) {
+		async pairWithInvitation(text, { scopes, onCode, timeoutMs = 120_000, replace } = {}) {
 			const inv = parseInvitation(text);
 			if (Math.floor(now() / 1000) > inv.expiresAt) throw new UcepError('INVITATION_EXPIRED');
 			const bound = boundDid();
@@ -599,17 +1206,20 @@ export function createConsumer({
 				throw new UcepError('PAIRING_PROOF_INVALID', 'another peer answered');
 			}
 			const peer = inv.providerPeerId;
-			const protocol = protocols.find((p) => parseProtocolId(p)?.extensionId === inv.extensionId);
+			const { extensionId } = inv;
+			const protocol = protocols.find((p) => parseProtocolId(p)?.extensionId === extensionId);
 			if (!protocol) throw new UcepError('UNKNOWN_EXTENSION');
 			const manifest = await fetchManifest(peer, protocol).catch(() => null);
 			if (
 				manifest &&
-				(manifest.ucepVersion < UCEP_VERSION || !manifest.pairingModes.includes('INVITATION'))
+				(manifest.ucepVersion < PAIRING_SINCE || !manifest.pairingModes.includes('INVITATION'))
 			) {
 				throw new UcepError('PAIRING_DISABLED');
 			}
+			const offered = await offersSignIn(peer, extensionId, manifest);
+			const named = await grantToReplace(peer, extensionId, replace, { inBand: false, offered });
 			const transcript = invitationTranscript({
-				extensionId: inv.extensionId,
+				extensionId,
 				invitationId: inv.invitationId,
 				providerPeerId: peer,
 				consumerPeerId: libp2p.peerId.toString(),
@@ -617,96 +1227,94 @@ export function createConsumer({
 				did: bound
 			});
 			const hash = await transcriptHash(transcript);
-			const request = {
-				pair: {
-					extensionId: inv.extensionId,
-					invitationId: inv.invitationId,
-					scopes: requested,
-					proof: await pairingProof(inv.secret, transcript),
-					label,
-					did: bound,
-					didProof: bound && signDid ? await signDid(hash) : undefined,
-					timestamp: BigInt(now())
+			const pair = {
+				extensionId,
+				invitationId: inv.invitationId,
+				scopes: requested,
+				proof: await pairingProof(inv.secret, transcript),
+				label,
+				did: bound,
+				didProof: bound && signDid ? await signDid(hash) : undefined,
+				timestamp: BigInt(now()),
+				signIn: canSignIn
+			};
+			let told = false;
+			const options = {
+				timeoutMs,
+				repeat: offered,
+				onPending: () => {
+					if (!told) onCode?.(shortAuthString(hash));
+					told = true;
 				}
 			};
-			const until = now() + timeoutMs;
-			let told = false;
-			for (;;) {
-				const p = pairResult(await exchange(peer, protocol, request));
-				if (p.status === 'GRANTED') return keepGrant(peer, inv.extensionId, p);
-				if (p.status !== 'PENDING') throw new UcepError(p.errorCode || 'PAIRING_DENIED', p.error);
-				if (!told) onCode?.(shortAuthString(hash));
-				told = true;
-				if (now() > until) throw new UcepError('PAIRING_UNKNOWN', 'no answer in time');
-				await wait(Number(p.retryAfterMs || 1000n));
+			const kept = { peer, extensionId, offered, transcript, addrs: inv.addrs };
+			try {
+				const p = await decided(
+					peer,
+					protocol,
+					{ pair: { ...pair, ...(await replaceFields(named, transcript)) } },
+					options
+				);
+				return await keep({ ...kept, p, named });
+			} catch (error) {
+				// Refused at the first check: the invitation is as it was, and the grant that the
+				// app did not choose itself is not at the provider any more (§5.3, "After a
+				// refusal").
+				const goOn =
+					error instanceof UcepError &&
+					error.code === 'REPLACE_REFUSED' &&
+					named &&
+					replace === undefined &&
+					!told;
+				if (!goOn) throw error;
+				const p = await decided(peer, protocol, { pair }, options);
+				return { ...(await keep({ ...kept, p, named: null })), ...beside(named) };
 			}
 		},
+
+		pairInBand,
 
 		/**
-		 * Pair in-band (ucep-auth.md §5.2). Show the code `onCode` receives,
-		 * large; the provider's human compares or types it.
+		 * End a pairing at the provider, and drop the grant here. A grant with a secret is ended on
+		 * a connection that signed in to it (ucep-auth.md §8), and stays here when the provider did
+		 * not end it: `forgetGrant` drops it all the same.
 		 *
-		 * @param {string} peer
-		 * @param {string} extensionId
-		 * @param {{ scopes: string[], onCode: (sas: string) => void, timeoutMs?: number }} options
+		 * @param {string} peer @param {string} extensionId
+		 * @param {{ grantId?: string, signal?: AbortSignal }} [options] `grantId`: which one, when
+		 *   there are several to sign in to for this address
 		 */
-		async pairInBand(peer, extensionId, { scopes, onCode, timeoutMs = 120_000 }) {
-			const bound = boundDid();
-			const protocol = await protocolOf(peer, extensionId);
-			const nonceC = randomBytes(32);
-			const first = pairResult(
-				await exchange(peer, protocol, {
-					pair: {
-						extensionId,
-						scopes,
-						label,
-						commitment: await sha256(nonceC),
-						timestamp: BigInt(now())
+		async unpair(peer, extensionId, { grantId, signal } = {}) {
+			const [held] = await signing.heldFor(peer, extensionId, grantId);
+			if (held) {
+				return withProvider(
+					peer,
+					extensionId,
+					{ grantId: held.grantId, signal },
+					async (at, last) => {
+						/** @type {import('./consumer-sign-in.js').ConnectionState['session']} */
+						let session = null;
+						const res = await signing.underSession(at, signal, () => {
+							({ session } = at.state);
+							return exchangeOn(
+								at.connection,
+								at.protocol,
+								{ unpair: { grantId: held.grantId, timestamp: BigInt(now()) } },
+								signal ? { signal } : {}
+							);
+						});
+						if (res.unpair?.success) {
+							await signing.drop(held.grantId);
+							return true;
+						}
+						if (last) return false;
+						// The session may have ended meanwhile.
+						if (at.state.session === session) at.state.session = null;
+						return AGAIN;
 					}
-				})
-			);
-			if (first.status !== 'PENDING' || !first.pairingId || !first.nonce?.length) {
-				throw new UcepError(first.errorCode || 'PAIRING_DENIED', first.error);
+				);
 			}
-			const hash = await transcriptHash(
-				inBandTranscript({
-					extensionId,
-					pairingId: first.pairingId,
-					providerPeerId: peer,
-					consumerPeerId: libp2p.peerId.toString(),
-					scopes,
-					did: bound,
-					nonceC,
-					nonceP: first.nonce
-				})
-			);
-			const reveal = {
-				pair: {
-					extensionId,
-					pairingId: first.pairingId,
-					scopes,
-					label,
-					nonce: nonceC,
-					did: bound,
-					didProof: bound && signDid ? await signDid(hash) : undefined,
-					timestamp: BigInt(now())
-				}
-			};
-			onCode(shortAuthString(hash));
-			const until = now() + timeoutMs;
-			for (;;) {
-				const p = pairResult(await exchange(peer, protocol, reveal));
-				if (p.status === 'GRANTED') return keepGrant(peer, extensionId, p);
-				if (p.status !== 'PENDING') throw new UcepError(p.errorCode || 'PAIRING_DENIED', p.error);
-				if (now() > until) throw new UcepError('PAIRING_UNKNOWN', 'no answer in time');
-				await wait(Number(p.retryAfterMs || 1000n));
-			}
-		},
-
-		/** @param {string} peer @param {string} extensionId */
-		async unpair(peer, extensionId) {
 			const g = await grants.get(grantKey(peer, extensionId));
-			if (!g) return false;
+			if (!g || (grantId && g.grantId !== grantId)) return false;
 			const protocol = await protocolOf(peer, extensionId);
 			const res = await exchange(peer, protocol, {
 				unpair: { grantId: g.grantId, timestamp: BigInt(now()) }
@@ -715,7 +1323,122 @@ export function createConsumer({
 			return Boolean(res.unpair?.success);
 		},
 
-		/** @returns {Promise<ConsumerGrant[]>} */
-		grants: () => grants.values()
+		/**
+		 * The grants this consumer holds, of both kinds. Those to sign in to have `signIn: true`;
+		 * their secrets stay in the store.
+		 *
+		 * @returns {Promise<ConsumerGrant[]>}
+		 */
+		grants: async () => [
+			...(await signing.all()).map(shownGrant),
+			...(await grants.values()).filter((g) => g.grantId && !hasSecret(g))
+		],
+
+		/**
+		 * Drop a grant on this side only, for example when its provider did not prove it any more
+		 * and the user removes the integration. It stays in the provider's list.
+		 *
+		 * @param {string} grantId
+		 * @returns {Promise<boolean>} whether there was one
+		 */
+		async forgetGrant(grantId) {
+			if (await signing.held(grantId)) {
+				await signing.drop(grantId);
+				return true;
+			}
+			const g = (await grants.values()).find((x) => x.grantId === grantId && !hasSecret(x));
+			if (!g) return false;
+			await grants.delete(grantKey(g.providerPeerId, g.extensionId));
+			return true;
+		},
+
+		/**
+		 * Whether this consumer can sign in: `did`, `signDid` and `signStatement` are set. A
+		 * provider that offers sign-in refuses the pairing of one that cannot.
+		 */
+		canSignIn,
+
+		/**
+		 * Make the statement of the day now, when there is none: for an app that wants the passkey
+		 * prompt at a moment of its choice, as a browser may ask for a click before one. Calls that
+		 * need a statement make one themselves otherwise.
+		 *
+		 * @param {{ signal?: AbortSignal }} [options]
+		 * @returns {Promise<{ expiresAt: number }>} its end, Unix seconds
+		 */
+		async prepareSignIn({ signal } = {}) {
+			const { expiresAt } = await statements.get({ signal });
+			return { expiresAt };
+		},
+
+		/**
+		 * The end of the statement there is, Unix seconds, or null: then the next call that signs
+		 * in asks for one. Nobody is asked by this.
+		 *
+		 * @returns {Promise<{ expiresAt: number } | null>}
+		 */
+		async signInReady() {
+			const s = await statements.kept();
+			return s && { expiresAt: s.expiresAt };
+		},
+
+		/** Drop the statement of the day: the next call that signs in asks for a new one. */
+		forgetStatement: () => statements.forget(),
+
+		/**
+		 * Sign in now, on the connection the next call would use, without a command.
+		 *
+		 * @param {string} peer
+		 * @param {string} extensionId
+		 * @param {{ grantId?: string, version?: string, signal?: AbortSignal }} [options]
+		 * @returns {Promise<{ grantId: string, peerId: string, endsAt: number }>} `peerId`: where
+		 *   the provider is; `endsAt`: Unix seconds
+		 */
+		async signIn(peer, extensionId, options = {}) {
+			return withProvider(peer, extensionId, options, async (at) => {
+				await signing.openSession(at, options.signal);
+				return {
+					grantId: at.grant.grantId,
+					peerId: at.peerId,
+					endsAt: at.state.session?.endsAt ?? 0
+				};
+			});
+		},
+
+		/**
+		 * The connections that are signed in, as far as this consumer knows: a provider may have
+		 * ended a session meanwhile, and the next call signs in again then.
+		 *
+		 * @returns {{ grantId: string, peerId: string, endsAt: number, limited: boolean }[]}
+		 */
+		sessions: () => signing.sessions(),
+
+		/**
+		 * Another address of a grant's provider (ucep-auth.md §6.5), from a new provider link its
+		 * user was given: the provider there proves this one grant, and the address is kept beside
+		 * those there were. No new pairing. Throws SIGN_IN_FAILED when the app there does not.
+		 *
+		 * @param {string} grantId
+		 * @param {string} text a PeerId, a multiaddr or a provider link
+		 * @param {{ version?: string, signal?: AbortSignal }} [options]
+		 * @returns {Promise<SignInGrant>}
+		 */
+		async addGrantAddress(grantId, text, { version, signal } = {}) {
+			const grant = await signing.held(grantId);
+			if (!grant) throw new UcepError('PAIRING_REQUIRED', 'no such grant to sign in to');
+			const { peerId, addrs } = parseProviderInput(text);
+			const at = await signing.reachAt(grant, { peerId, addrs }, { version, signal });
+			await signing.noteProved(grantId, at.connection, addrs);
+			return /** @type {SignInGrant} */ (shownGrant((await signing.held(grantId)) ?? grant));
+		},
+
+		/**
+		 * Remove an address of a grant, on its user's word. The last one stays: `forgetGrant` drops
+		 * the grant.
+		 *
+		 * @param {string} grantId @param {string} peerId
+		 * @returns {Promise<boolean>}
+		 */
+		removeGrantAddress: (grantId, peerId) => signing.removeAddress(grantId, peerId)
 	};
 }

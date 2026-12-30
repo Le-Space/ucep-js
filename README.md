@@ -1,12 +1,13 @@
 # @le-space/ucep
 
-Reference implementation of the **Universal Connectivity Extension Protocol (UCEP)**, wire revision 2: one libp2p peer offers an _extension_ – named commands – and others discover it, call it, and pair with it for the commands that need permission.
+Reference implementation of the **Universal Connectivity Extension Protocol (UCEP)**, wire revision 3: one libp2p peer offers an _extension_ – named commands – and others discover it, call it, and pair with it for the commands that need permission.
 
-Spec: [Le-Space/ucep-spec](https://github.com/Le-Space/ucep-spec) (Working Draft). This library follows it and passes its test vectors.
+Spec: [Le-Space/ucep-spec](https://github.com/Le-Space/ucep-spec) (Working Draft). This library follows it and passes its test vectors. Revision 3, signing in to a grant, is a draft there.
 
 - **Provider**: serves an extension on `/uc/extension/{id}/{version}`, answers the manifest, runs commands, checks grants and scopes, keeps idempotent results, refuses answers too large for a relayed connection.
 - **Consumer**: finds extensions through identify (never through pubsub), keeps a catalogue with online / withdrawn / offline status, adds providers by PeerId, multiaddr or provider link, calls commands.
 - **Pairing**: with an invitation (QR code or link, `web+ucep:pair?…`, HMAC proof bound to both PeerIds), or in-band over libp2p (commit and reveal, the same six-digit code on both screens, the provider's human approves). Optional DID binding: `did:key` Ed25519 or P-256 (in either spelling of the point), signed directly or by a passkey (WebAuthn); a provider can require it.
+- **Signing in** (`signIn: true`, off by default): a grant is opened by the DID it bound and a secret of its own, together, with a sign-in on every connection. It works from any PeerId and any of the user's devices, and the consumer knows its provider by the same secret at whatever PeerId. See [below](#signing-in-to-a-grant).
 - Plain JavaScript (ESM, JSDoc), libp2p 3, WebCrypto only: runs in browsers and in Node 22+.
 
 How it runs between peers, step by step, and the extensions in use today: [docs/sequences.md](docs/sequences.md).
@@ -93,7 +94,92 @@ await consumer.limitsFor(peerId, 'belege-bridge'); // { request: 1048576, respon
 - On a **limited** connection (relayed, with a data limit below `RELAY_BUDGET`) 64 KiB holds both ways, whatever the manifest says: the consumer fails with `TOO_LARGE`, `open a direct connection first`.
 - Security: a bigger limit lets any peer that can open the stream make the provider buffer that much, eight streams at a time. State one only for peers admitted before the protocol, for example behind a gate of known devices, and only as big as the extension needs.
 
-Grants and the catalogue live in memory by default; pass `store` with your own key-value stores to keep them across restarts (the spec asks for it, together with a stable libp2p key).
+## Signing in to a grant
+
+Without it, a grant belongs to the consumer's PeerId and is lost with it. A provider that **offers sign-in** has another kind of grant (ucep-auth.md §2.1, §6): it has a secret, handed over once with `GRANTED`, and it binds a DID. Both together open it, on each connection anew, and no PeerId has to stay the same.
+
+### The provider
+
+```js
+const provider = createProvider({ libp2p, manifest, commands, signIn: true, store });
+```
+
+- Commands with a scope run only on a connection that signed in, under the grant of that sign-in. Public commands and the manifest are answered for every peer, as before.
+- Every pairing binds a DID that can sign in. A pairing without one gets `DID_REQUIRED`, and so does one whose DID proof is `RAW`. Pass `allowRawStatement: true` only where the extension's document says that a statement may be `RAW` (ucep-auth.md §6.2).
+- A consumer that cannot sign in gets `PAIRING_DISABLED`, with a sentence to show.
+- **Turning it on ends the grants there are.** They have no secret, so `start()` revokes them (`grant:revoked`), and each consumer pairs once more. There is no way back: without `signIn` a grant with a secret opens nothing.
+- `approve(id, { code })` makes the grant at once and returns it. It throws `REPLACE_REFUSED` when the grant that the pairing names is not there any more, and `INVITATION_EXPIRED` after the invitation's end. When the other app has not asked for two minutes, it returns nothing, and the grant is made when that app asks again.
+- What is approved is what `pairing:pending` showed. A later request with another DID, other scopes, another label or another grant to replace is refused, and an invitation that was declined stays so.
+- `pairing:pending` carries `replaces`: the `grantId` whose place the new grant takes, or `''`. The dialog says which grant that is, and that the app can come back from its user's other devices without a new pairing.
+- `sessions()` lists the connections that are signed in, `grants()` shows `lastSignInAt`, and there are the events `session:opened`, `session:closed` and `grant:replaced`. `revoke(grantId)` ends a grant's sessions at once.
+- One grant has at most 8 sessions (`sessionsPerGrant`); the one unused for the longest time goes, and its consumer signs in again when it needs it.
+
+### The consumer
+
+```js
+const consumer = createConsumer({
+	libp2p,
+	label: 'Belege, Laptop',
+	did,
+	// The binding of a pairing: an assertion with the hash as its challenge.
+	signDid: (hash) => assertion(hash, { userVerification: 'preferred' }),
+	// The statement of the day: the authenticator MUST verify its user.
+	signStatement: (hash, { peerId, expiresAt }) => assertion(hash, { userVerification: 'required' }),
+	store: { grants, catalogue, statements }
+});
+
+await consumer.pairWithInvitation(scannedText);
+await consumer.call(peerId, 'invoice', 'create-eigenbeleg', { reason: '…' }); // signs in by itself
+```
+
+- `call` and `unpair` sign in on the connection they use, also when that is another one than last time, and send the same request again when the provider had ended the session.
+- **One prompt per PeerId and day.** A statement says that this DID uses this PeerId until a time, at most 24 hours. It names no provider, so one serves them all. `signStatement` is asked only within a call the app made, and calls at the same time share the answer. Around a first pairing a passkey is asked twice: for the statement and for the binding.
+- `prepareSignIn()` makes the statement at a moment the app chooses, for example on a click, as some browsers want one before a passkey prompt. `signInReady()` tells whether there is one, without asking. `forgetStatement()` drops it.
+- **Nothing is sent to a peer that does not prove the grant**: no command, also not a public one and whatever its manifest says, no DID and no statement. Then `call` fails with `SIGN_IN_FAILED` and `error.signIn.proved === false`. The grant may have been revoked, or another peer may answer there; the consumer cannot tell which. Say so to the user, and start no pairing by yourself.
+- **The provider moved.** `addGrantAddress(grantId, link)` tries this one grant at a new address and keeps it beside the old ones, without a new pairing. `call` tries all of them, so an app that still passes the old PeerId reaches the new one. The event `grant:address` says when a grant was proved at a PeerId for the first time; tell the user. An address where the grant could not be proved for 30 days is dropped, unless it is the only one, and `removeGrantAddress` drops one at once. The grant remembers such a PeerId: a call to it goes to the addresses that are left, never to whoever answers there.
+- **Pairing again** takes the place of the grant this consumer holds for that provider, when there is exactly one. The provider's human confirms it. The result has `replaced`, or `keptBeside` when the provider did not take the old grant over: then both stand, and the user should hear that this is another pairing. Choose with `replace: grantId`, or name none with `replace: false`. A grant chosen by its id is replaced or the pairing fails (`REPLACE_REFUSED`) at a provider that does not offer sign-in.
+- **Two grants at one provider** share a connection, and a connection has one session. Pass `grantId` to say which one a call is for. The library signs in anew at each change, and the provider limits how often, so do not alternate between them call by call.
+- `forgetGrant(grantId)` drops a grant on this side only.
+
+What went wrong around a sign-in is in `error.signIn`:
+
+| `error.code` | What the app does |
+|---|---|
+| `SIGN_IN_FAILED`, `proved: false` | "The app at this address did not prove the pairing." Offer a new link, or to remove the integration. |
+| `SIGN_IN_FAILED`, `RATE_LIMITED`, `proved: true` | Try again later (`retryAfterMs`). |
+| `STATEMENT_REFUSED` | Show `providerTime` beside `ownTime` when they differ. Never sign for the provider's time. |
+| `DID_MISMATCH` | This grant belongs to another DID than the one the app signs with now. |
+| `GRANT_EXPIRED` | Pair again only when `ownRecordExpired` is true. Otherwise tell the user what the provider said. |
+
+### What an app keeps, and how
+
+| `store` | Holds | How |
+|---|---|---|
+| provider `grants` | the grants, with `secretHex` | Durable and encrypted. The secret has to be readable for the provider, so it is as safe as this store. The devices of one user may share it. The use of a grant is noted in a record of its own (`used|<grantId>`), so noting it cannot bring back a grant that another device revoked. |
+| provider `invitations` | open invitations, with their secrets until they are used | Durable is optional. |
+| consumer `grants` | the grants, with `secretHex` and the addresses they were proved at | Durable and encrypted. The devices of one user may share it, when only they can read it. Then each of them signs in without a new pairing. A grant has two records: `sign-in|<grantId>`, written once, and `sign-in-at|<grantId>` with its addresses. |
+| consumer `statements` | the statement of the day | **This device only, never shared.** Without it the statement lives in memory and a reload asks for a new one. It is of use after a reload only when the libp2p key is kept as well. |
+| consumer `catalogue` | what providers serve | Public. |
+
+- `grants()`, events and a handler's `grant` never contain a secret. Read the stores only to copy them, and log neither a stored grant nor a statement.
+- The records are plain objects of strings, numbers, booleans and arrays. Keep them whole, with the fields you do not know.
+- The libp2p key may be new on every start for grants to sign in to. For a grant of the old kind it must be kept, as before.
+- Sessions live in memory, and a new start has none. So do the answers of idempotent commands and in-band pairings, as before.
+
+### What changes for an app that upgrades
+
+**A consumer app** that does nothing keeps working at every provider that does not offer sign-in, with its grants and its stores as they are. To be ready for one that does:
+
+1. Pass `signStatement` beside `did` and `signDid`. `consumer.canSignIn` tells whether all three are there.
+2. Keep `store.grants` encrypted: it holds secrets from the first pairing with such a provider on. Its keys for these grants start with `sign-in|` and `sign-in-at|`.
+3. Handle the codes of the table above. In a list of grants, `signIn: true` marks the new kind; those have `did` and `addresses`.
+4. When the provider begins to offer sign-in, `call` fails with `PAIRING_REQUIRED`, and the user pairs once more. The new grant takes nothing over from the old one, so finish what is open under it before.
+
+**A provider app** turns `signIn: true` on when the consumers it knows have done so. Before that: its extension's document says whether a `RAW` statement counts, its pairing dialog shows `replaces`, and its grant store is encrypted.
+
+**Every app**: `UCEP_VERSION` is 3. An enum value this library does not know reads as `'UNRECOGNIZED'` instead of failing the message; as an error code it arrives as `INTERNAL`.
+
+Grants and the catalogue live in memory by default; pass `store` with your own key-value stores to keep them across restarts (the spec asks for it, for grants of the old kind together with a stable libp2p key).
 
 ## Tests
 
@@ -101,7 +187,10 @@ Grants and the catalogue live in memory by default; pass `store` with your own k
 npm test
 ```
 
-- the spec's test vectors (invitation URI, transcripts, proofs, codes, DID signatures);
+- the spec's test vectors (invitation URI, transcripts, proofs, codes, DID signatures; statements, sign-ins and replacements, on both sides);
+- signing in, at a provider met by a hand-made client: wrong secret, wrong DID, statements that must be refused, replayed messages, sessions that end with their connection, statement, grant or limit, unpairing, a lost answer of a pairing;
+- signing in with the library on both sides: one prompt a day over many connections, a new PeerId, a provider that moved, a peer at its address that does not hold the grant, pairing again, and all of it through a circuit relay;
+- the change-over: the published 0.2.0-draft.9 as an older consumer and as an older provider;
 - DID binding with fresh Ed25519 and P-256 keys, including a passkey assertion;
 - two and three real libp2p nodes over the in-memory transport (Noise, Yamux, identify): discovery and manifest, scopes and error codes, idempotency, both pairing modes, a DID bound and a DID faked, revocation and unpairing, a provider going offline and an extension withdrawn;
 - limits per extension: a provider stating 1 MiB and consumers with and without a limit of their own, an older provider stating none, a request over the limit failing locally, a longer length prefix refused before buffering, a limited relayed connection at 64 KiB and a generous relay carrying the stated limit;
@@ -111,7 +200,7 @@ npm test
 
 ## Protobuf
 
-`src/pb/messages.proto` is a copy of the spec's; `npm run generate` rebuilds `src/pb/messages.js` (protons, then esbuild).
+`src/pb/messages.proto` is a copy of the spec's; `npm run generate` rebuilds `src/pb/messages.js` (protons, then esbuild, then one import is changed: enums are read by `src/pb/enumeration.js`, which does not fail on a value it does not know, as ucep.md §10 asks from revision 3 on).
 
 ## License
 

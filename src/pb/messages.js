@@ -1,4 +1,5 @@
-import { decodeMessage, encodeMessage, enumeration, MaxLengthError, message, streamMessage } from "protons-runtime";
+import { decodeMessage, encodeMessage, MaxLengthError, message, streamMessage } from "protons-runtime";
+import { enumeration } from "./enumeration.js";
 import { alloc as uint8ArrayAlloc } from "uint8arrays/alloc";
 var ext;
 ((ext2) => {
@@ -65,6 +66,10 @@ var ext;
             w.uint32(98);
             ext2.Limits.codec().encode(obj.limits, w);
           }
+          if (obj.signIn != null && obj.signIn !== false) {
+            w.uint32(104);
+            w.bool(obj.signIn);
+          }
           if (opts.lengthDelimited !== false) {
             w.ldelim();
           }
@@ -80,7 +85,8 @@ var ext;
             icon: "",
             ucepVersion: 0,
             pairingModes: [],
-            scopes: []
+            scopes: [],
+            signIn: false
           };
           const end = length == null ? r.len : r.pos + length;
           while (r.pos < end) {
@@ -147,6 +153,10 @@ var ext;
                 obj.limits = ext2.Limits.codec().decode(r, r.uint32(), {
                   limits: opts.limits?.limits
                 });
+                break;
+              }
+              case 13: {
+                obj.signIn = r.bool();
                 break;
               }
               default: {
@@ -275,6 +285,13 @@ var ext;
                 yield* ext2.Limits.codec().stream(r, r.uint32(), `${prefix}limits.`, {
                   limits: opts.limits?.limits
                 });
+                break;
+              }
+              case 13: {
+                yield {
+                  field: `${prefix}signIn`,
+                  value: r.bool()
+                };
                 break;
               }
               default: {
@@ -714,22 +731,32 @@ var ext;
             w.fork();
           }
           obj = { ...obj };
+          if (obj.signIn != null) {
+            obj.unpair = void 0;
+            obj.pair = void 0;
+            obj.command = void 0;
+            obj.manifest = void 0;
+          }
           if (obj.unpair != null) {
+            obj.signIn = void 0;
             obj.pair = void 0;
             obj.command = void 0;
             obj.manifest = void 0;
           }
           if (obj.pair != null) {
+            obj.signIn = void 0;
             obj.unpair = void 0;
             obj.command = void 0;
             obj.manifest = void 0;
           }
           if (obj.command != null) {
+            obj.signIn = void 0;
             obj.unpair = void 0;
             obj.pair = void 0;
             obj.manifest = void 0;
           }
           if (obj.manifest != null) {
+            obj.signIn = void 0;
             obj.unpair = void 0;
             obj.pair = void 0;
             obj.command = void 0;
@@ -749,6 +776,10 @@ var ext;
           if (obj.unpair != null) {
             w.uint32(34);
             ext2.UnpairRequest.codec().encode(obj.unpair, w);
+          }
+          if (obj.signIn != null) {
+            w.uint32(42);
+            ext2.SignInRequest.codec().encode(obj.signIn, w);
           }
           if (opts.lengthDelimited !== false) {
             w.ldelim();
@@ -783,28 +814,44 @@ var ext;
                 });
                 break;
               }
+              case 5: {
+                obj.signIn = ext2.SignInRequest.codec().decode(r, r.uint32(), {
+                  limits: opts.limits?.signIn
+                });
+                break;
+              }
               default: {
                 r.skipType(tag & 7);
                 break;
               }
             }
           }
+          if (obj.signIn != null) {
+            delete obj.unpair;
+            delete obj.pair;
+            delete obj.command;
+            delete obj.manifest;
+          }
           if (obj.unpair != null) {
+            delete obj.signIn;
             delete obj.pair;
             delete obj.command;
             delete obj.manifest;
           }
           if (obj.pair != null) {
+            delete obj.signIn;
             delete obj.unpair;
             delete obj.command;
             delete obj.manifest;
           }
           if (obj.command != null) {
+            delete obj.signIn;
             delete obj.unpair;
             delete obj.pair;
             delete obj.manifest;
           }
           if (obj.manifest != null) {
+            delete obj.signIn;
             delete obj.unpair;
             delete obj.pair;
             delete obj.command;
@@ -843,6 +890,12 @@ var ext;
               case 4: {
                 yield* ext2.UnpairRequest.codec().stream(r, r.uint32(), `${prefix}unpair.`, {
                   limits: opts.limits?.unpair
+                });
+                break;
+              }
+              case 5: {
+                yield* ext2.SignInRequest.codec().stream(r, r.uint32(), `${prefix}signIn.`, {
+                  limits: opts.limits?.signIn
                 });
                 break;
               }
@@ -886,22 +939,32 @@ var ext;
             w.fork();
           }
           obj = { ...obj };
+          if (obj.signIn != null) {
+            obj.unpair = void 0;
+            obj.pair = void 0;
+            obj.command = void 0;
+            obj.manifest = void 0;
+          }
           if (obj.unpair != null) {
+            obj.signIn = void 0;
             obj.pair = void 0;
             obj.command = void 0;
             obj.manifest = void 0;
           }
           if (obj.pair != null) {
+            obj.signIn = void 0;
             obj.unpair = void 0;
             obj.command = void 0;
             obj.manifest = void 0;
           }
           if (obj.command != null) {
+            obj.signIn = void 0;
             obj.unpair = void 0;
             obj.pair = void 0;
             obj.manifest = void 0;
           }
           if (obj.manifest != null) {
+            obj.signIn = void 0;
             obj.unpair = void 0;
             obj.pair = void 0;
             obj.command = void 0;
@@ -921,6 +984,10 @@ var ext;
           if (obj.unpair != null) {
             w.uint32(34);
             ext2.UnpairResponse.codec().encode(obj.unpair, w);
+          }
+          if (obj.signIn != null) {
+            w.uint32(42);
+            ext2.SignInResponse.codec().encode(obj.signIn, w);
           }
           if (opts.lengthDelimited !== false) {
             w.ldelim();
@@ -955,28 +1022,44 @@ var ext;
                 });
                 break;
               }
+              case 5: {
+                obj.signIn = ext2.SignInResponse.codec().decode(r, r.uint32(), {
+                  limits: opts.limits?.signIn
+                });
+                break;
+              }
               default: {
                 r.skipType(tag & 7);
                 break;
               }
             }
           }
+          if (obj.signIn != null) {
+            delete obj.unpair;
+            delete obj.pair;
+            delete obj.command;
+            delete obj.manifest;
+          }
           if (obj.unpair != null) {
+            delete obj.signIn;
             delete obj.pair;
             delete obj.command;
             delete obj.manifest;
           }
           if (obj.pair != null) {
+            delete obj.signIn;
             delete obj.unpair;
             delete obj.command;
             delete obj.manifest;
           }
           if (obj.command != null) {
+            delete obj.signIn;
             delete obj.unpair;
             delete obj.pair;
             delete obj.manifest;
           }
           if (obj.manifest != null) {
+            delete obj.signIn;
             delete obj.unpair;
             delete obj.pair;
             delete obj.command;
@@ -1015,6 +1098,12 @@ var ext;
               case 4: {
                 yield* ext2.UnpairResponse.codec().stream(r, r.uint32(), `${prefix}unpair.`, {
                   limits: opts.limits?.unpair
+                });
+                break;
+              }
+              case 5: {
+                yield* ext2.SignInResponse.codec().stream(r, r.uint32(), `${prefix}signIn.`, {
+                  limits: opts.limits?.signIn
                 });
                 break;
               }
@@ -1594,6 +1683,10 @@ var ext;
     ErrorCode2["PAIRING_UNKNOWN"] = "PAIRING_UNKNOWN";
     ErrorCode2["COMMITMENT_MISMATCH"] = "COMMITMENT_MISMATCH";
     ErrorCode2["DID_REQUIRED"] = "DID_REQUIRED";
+    ErrorCode2["SIGN_IN_FAILED"] = "SIGN_IN_FAILED";
+    ErrorCode2["STATEMENT_REFUSED"] = "STATEMENT_REFUSED";
+    ErrorCode2["DID_MISMATCH"] = "DID_MISMATCH";
+    ErrorCode2["REPLACE_REFUSED"] = "REPLACE_REFUSED";
   })(ErrorCode = ext2.ErrorCode || (ext2.ErrorCode = {}));
   let __ErrorCodeValues;
   ((__ErrorCodeValues2) => {
@@ -1619,6 +1712,10 @@ var ext;
     __ErrorCodeValues2[__ErrorCodeValues2["PAIRING_UNKNOWN"] = 28] = "PAIRING_UNKNOWN";
     __ErrorCodeValues2[__ErrorCodeValues2["COMMITMENT_MISMATCH"] = 29] = "COMMITMENT_MISMATCH";
     __ErrorCodeValues2[__ErrorCodeValues2["DID_REQUIRED"] = 30] = "DID_REQUIRED";
+    __ErrorCodeValues2[__ErrorCodeValues2["SIGN_IN_FAILED"] = 31] = "SIGN_IN_FAILED";
+    __ErrorCodeValues2[__ErrorCodeValues2["STATEMENT_REFUSED"] = 32] = "STATEMENT_REFUSED";
+    __ErrorCodeValues2[__ErrorCodeValues2["DID_MISMATCH"] = 33] = "DID_MISMATCH";
+    __ErrorCodeValues2[__ErrorCodeValues2["REPLACE_REFUSED"] = 34] = "REPLACE_REFUSED";
   })(__ErrorCodeValues || (__ErrorCodeValues = {}));
   ((ErrorCode2) => {
     ErrorCode2.codec = () => {
@@ -1680,6 +1777,18 @@ var ext;
             w.uint32(90);
             w.string(obj.pairingId);
           }
+          if (obj.signIn != null && obj.signIn !== false) {
+            w.uint32(96);
+            w.bool(obj.signIn);
+          }
+          if (obj.replaceGrantId != null && obj.replaceGrantId !== "") {
+            w.uint32(106);
+            w.string(obj.replaceGrantId);
+          }
+          if (obj.replaceProof != null && obj.replaceProof.byteLength > 0) {
+            w.uint32(114);
+            w.bytes(obj.replaceProof);
+          }
           if (opts.lengthDelimited !== false) {
             w.ldelim();
           }
@@ -1694,7 +1803,10 @@ var ext;
             timestamp: 0n,
             commitment: uint8ArrayAlloc(0),
             nonce: uint8ArrayAlloc(0),
-            pairingId: ""
+            pairingId: "",
+            signIn: false,
+            replaceGrantId: "",
+            replaceProof: uint8ArrayAlloc(0)
           };
           const end = length == null ? r.len : r.pos + length;
           while (r.pos < end) {
@@ -1747,6 +1859,18 @@ var ext;
               }
               case 11: {
                 obj.pairingId = r.string();
+                break;
+              }
+              case 12: {
+                obj.signIn = r.bool();
+                break;
+              }
+              case 13: {
+                obj.replaceGrantId = r.string();
+                break;
+              }
+              case 14: {
+                obj.replaceProof = r.bytes();
                 break;
               }
               default: {
@@ -1849,6 +1973,27 @@ var ext;
                 yield {
                   field: `${prefix}pairingId`,
                   value: r.string()
+                };
+                break;
+              }
+              case 12: {
+                yield {
+                  field: `${prefix}signIn`,
+                  value: r.bool()
+                };
+                break;
+              }
+              case 13: {
+                yield {
+                  field: `${prefix}replaceGrantId`,
+                  value: r.string()
+                };
+                break;
+              }
+              case 14: {
+                yield {
+                  field: `${prefix}replaceProof`,
+                  value: r.bytes()
                 };
                 break;
               }
@@ -2097,6 +2242,14 @@ var ext;
             w.uint32(74);
             w.bytes(obj.nonce);
           }
+          if (obj.grantSecret != null && obj.grantSecret.byteLength > 0) {
+            w.uint32(82);
+            w.bytes(obj.grantSecret);
+          }
+          if (obj.replacedProof != null && obj.replacedProof.byteLength > 0) {
+            w.uint32(90);
+            w.bytes(obj.replacedProof);
+          }
           if (opts.lengthDelimited !== false) {
             w.ldelim();
           }
@@ -2110,7 +2263,9 @@ var ext;
             error: "",
             retryAfterMs: 0n,
             pairingId: "",
-            nonce: uint8ArrayAlloc(0)
+            nonce: uint8ArrayAlloc(0),
+            grantSecret: uint8ArrayAlloc(0),
+            replacedProof: uint8ArrayAlloc(0)
           };
           const end = length == null ? r.len : r.pos + length;
           while (r.pos < end) {
@@ -2153,6 +2308,14 @@ var ext;
               }
               case 9: {
                 obj.nonce = r.bytes();
+                break;
+              }
+              case 10: {
+                obj.grantSecret = r.bytes();
+                break;
+              }
+              case 11: {
+                obj.replacedProof = r.bytes();
                 break;
               }
               default: {
@@ -2241,6 +2404,20 @@ var ext;
               case 9: {
                 yield {
                   field: `${prefix}nonce`,
+                  value: r.bytes()
+                };
+                break;
+              }
+              case 10: {
+                yield {
+                  field: `${prefix}grantSecret`,
+                  value: r.bytes()
+                };
+                break;
+              }
+              case 11: {
+                yield {
+                  field: `${prefix}replacedProof`,
                   value: r.bytes()
                 };
                 break;
@@ -2475,6 +2652,462 @@ var ext;
     }
     UnpairResponse2.stream = stream2;
   })(UnpairResponse = ext2.UnpairResponse || (ext2.UnpairResponse = {}));
+  let SignInRequest;
+  ((SignInRequest2) => {
+    let _codec2;
+    SignInRequest2.codec = () => {
+      if (_codec2 == null) {
+        _codec2 = message((obj, w, opts = {}) => {
+          if (opts.lengthDelimited !== false) {
+            w.fork();
+          }
+          if (obj.extensionId != null && obj.extensionId !== "") {
+            w.uint32(10);
+            w.string(obj.extensionId);
+          }
+          if (obj.grantId != null && obj.grantId !== "") {
+            w.uint32(18);
+            w.string(obj.grantId);
+          }
+          if (obj.nonce != null && obj.nonce.byteLength > 0) {
+            w.uint32(26);
+            w.bytes(obj.nonce);
+          }
+          if (obj.proof != null && obj.proof.byteLength > 0) {
+            w.uint32(34);
+            w.bytes(obj.proof);
+          }
+          if (obj.signInId != null && obj.signInId !== "") {
+            w.uint32(42);
+            w.string(obj.signInId);
+          }
+          if (obj.did != null && obj.did !== "") {
+            w.uint32(50);
+            w.string(obj.did);
+          }
+          if (obj.statement != null && obj.statement.byteLength > 0) {
+            w.uint32(58);
+            w.bytes(obj.statement);
+          }
+          if (obj.statementProof != null) {
+            w.uint32(66);
+            ext2.DidProof.codec().encode(obj.statementProof, w);
+          }
+          if (obj.timestamp != null && obj.timestamp !== 0n) {
+            w.uint32(72);
+            w.int64(obj.timestamp);
+          }
+          if (opts.lengthDelimited !== false) {
+            w.ldelim();
+          }
+        }, (r, length, opts = {}) => {
+          const obj = {
+            extensionId: "",
+            grantId: "",
+            nonce: uint8ArrayAlloc(0),
+            proof: uint8ArrayAlloc(0),
+            signInId: "",
+            did: "",
+            statement: uint8ArrayAlloc(0),
+            timestamp: 0n
+          };
+          const end = length == null ? r.len : r.pos + length;
+          while (r.pos < end) {
+            const tag = r.uint32();
+            switch (tag >>> 3) {
+              case 1: {
+                obj.extensionId = r.string();
+                break;
+              }
+              case 2: {
+                obj.grantId = r.string();
+                break;
+              }
+              case 3: {
+                obj.nonce = r.bytes();
+                break;
+              }
+              case 4: {
+                obj.proof = r.bytes();
+                break;
+              }
+              case 5: {
+                obj.signInId = r.string();
+                break;
+              }
+              case 6: {
+                obj.did = r.string();
+                break;
+              }
+              case 7: {
+                obj.statement = r.bytes();
+                break;
+              }
+              case 8: {
+                obj.statementProof = ext2.DidProof.codec().decode(r, r.uint32(), {
+                  limits: opts.limits?.statementProof
+                });
+                break;
+              }
+              case 9: {
+                obj.timestamp = r.int64();
+                break;
+              }
+              default: {
+                r.skipType(tag & 7);
+                break;
+              }
+            }
+          }
+          return obj;
+        }, function* (r, length, prefix, opts = {}) {
+          const end = length == null ? r.len : r.pos + length;
+          if (prefix !== ".") {
+            yield {
+              field: prefix.endsWith(".") ? prefix.substring(0, prefix.length - 1) : prefix,
+              type: "start",
+              message: "ext.SignInRequest"
+            };
+          }
+          while (r.pos < end) {
+            const tag = r.uint32();
+            switch (tag >>> 3) {
+              case 1: {
+                yield {
+                  field: `${prefix}extensionId`,
+                  value: r.string()
+                };
+                break;
+              }
+              case 2: {
+                yield {
+                  field: `${prefix}grantId`,
+                  value: r.string()
+                };
+                break;
+              }
+              case 3: {
+                yield {
+                  field: `${prefix}nonce`,
+                  value: r.bytes()
+                };
+                break;
+              }
+              case 4: {
+                yield {
+                  field: `${prefix}proof`,
+                  value: r.bytes()
+                };
+                break;
+              }
+              case 5: {
+                yield {
+                  field: `${prefix}signInId`,
+                  value: r.string()
+                };
+                break;
+              }
+              case 6: {
+                yield {
+                  field: `${prefix}did`,
+                  value: r.string()
+                };
+                break;
+              }
+              case 7: {
+                yield {
+                  field: `${prefix}statement`,
+                  value: r.bytes()
+                };
+                break;
+              }
+              case 8: {
+                yield* ext2.DidProof.codec().stream(r, r.uint32(), `${prefix}statementProof.`, {
+                  limits: opts.limits?.statementProof
+                });
+                break;
+              }
+              case 9: {
+                yield {
+                  field: `${prefix}timestamp`,
+                  value: r.int64()
+                };
+                break;
+              }
+              default: {
+                r.skipType(tag & 7);
+                break;
+              }
+            }
+          }
+          if (prefix !== ".") {
+            yield {
+              field: prefix.endsWith(".") ? prefix.substring(0, prefix.length - 1) : prefix,
+              type: "end",
+              message: "ext.SignInRequest"
+            };
+          }
+        });
+      }
+      return _codec2;
+    };
+    function encode2(obj) {
+      return encodeMessage(obj, SignInRequest2.codec());
+    }
+    SignInRequest2.encode = encode2;
+    function decode2(buf, opts) {
+      return decodeMessage(buf, SignInRequest2.codec(), opts);
+    }
+    SignInRequest2.decode = decode2;
+    function stream2(buf, opts) {
+      return streamMessage(buf, SignInRequest2.codec(), opts);
+    }
+    SignInRequest2.stream = stream2;
+  })(SignInRequest = ext2.SignInRequest || (ext2.SignInRequest = {}));
+  let SignInResponse;
+  ((SignInResponse2) => {
+    let Status;
+    ((Status2) => {
+      Status2["STATUS_UNSPECIFIED"] = "STATUS_UNSPECIFIED";
+      Status2["GRANTED"] = "GRANTED";
+      Status2["PENDING"] = "PENDING";
+      Status2["DENIED"] = "DENIED";
+    })(Status = SignInResponse2.Status || (SignInResponse2.Status = {}));
+    let __StatusValues;
+    ((__StatusValues2) => {
+      __StatusValues2[__StatusValues2["STATUS_UNSPECIFIED"] = 0] = "STATUS_UNSPECIFIED";
+      __StatusValues2[__StatusValues2["GRANTED"] = 1] = "GRANTED";
+      __StatusValues2[__StatusValues2["PENDING"] = 2] = "PENDING";
+      __StatusValues2[__StatusValues2["DENIED"] = 3] = "DENIED";
+    })(__StatusValues || (__StatusValues = {}));
+    ((Status2) => {
+      Status2.codec = () => {
+        return enumeration(__StatusValues);
+      };
+    })(Status = SignInResponse2.Status || (SignInResponse2.Status = {}));
+    let _codec2;
+    SignInResponse2.codec = () => {
+      if (_codec2 == null) {
+        _codec2 = message((obj, w, opts = {}) => {
+          if (opts.lengthDelimited !== false) {
+            w.fork();
+          }
+          if (obj.status != null && __StatusValues[obj.status] !== 0) {
+            w.uint32(8);
+            ext2.SignInResponse.Status.codec().encode(obj.status, w);
+          }
+          if (obj.signInId != null && obj.signInId !== "") {
+            w.uint32(18);
+            w.string(obj.signInId);
+          }
+          if (obj.nonce != null && obj.nonce.byteLength > 0) {
+            w.uint32(26);
+            w.bytes(obj.nonce);
+          }
+          if (obj.proof != null && obj.proof.byteLength > 0) {
+            w.uint32(34);
+            w.bytes(obj.proof);
+          }
+          if (obj.scopes != null && obj.scopes.length > 0) {
+            for (const value of obj.scopes) {
+              w.uint32(42);
+              w.string(value);
+            }
+          }
+          if (obj.errorCode != null && __ErrorCodeValues[obj.errorCode] !== 0) {
+            w.uint32(48);
+            ext2.ErrorCode.codec().encode(obj.errorCode, w);
+          }
+          if (obj.error != null && obj.error !== "") {
+            w.uint32(58);
+            w.string(obj.error);
+          }
+          if (obj.providerTime != null && obj.providerTime !== 0n) {
+            w.uint32(64);
+            w.int64(obj.providerTime);
+          }
+          if (obj.retryAfterMs != null && obj.retryAfterMs !== 0n) {
+            w.uint32(72);
+            w.int64(obj.retryAfterMs);
+          }
+          if (opts.lengthDelimited !== false) {
+            w.ldelim();
+          }
+        }, (r, length, opts = {}) => {
+          const obj = {
+            status: "STATUS_UNSPECIFIED" /* STATUS_UNSPECIFIED */,
+            signInId: "",
+            nonce: uint8ArrayAlloc(0),
+            proof: uint8ArrayAlloc(0),
+            scopes: [],
+            errorCode: "ERROR_UNSPECIFIED" /* ERROR_UNSPECIFIED */,
+            error: "",
+            providerTime: 0n,
+            retryAfterMs: 0n
+          };
+          const end = length == null ? r.len : r.pos + length;
+          while (r.pos < end) {
+            const tag = r.uint32();
+            switch (tag >>> 3) {
+              case 1: {
+                obj.status = ext2.SignInResponse.Status.codec().decode(r);
+                break;
+              }
+              case 2: {
+                obj.signInId = r.string();
+                break;
+              }
+              case 3: {
+                obj.nonce = r.bytes();
+                break;
+              }
+              case 4: {
+                obj.proof = r.bytes();
+                break;
+              }
+              case 5: {
+                if (opts.limits?.scopes != null && obj.scopes.length === opts.limits.scopes) {
+                  throw new MaxLengthError('Decode error - repeated field "scopes" had too many elements');
+                }
+                obj.scopes.push(r.string());
+                break;
+              }
+              case 6: {
+                obj.errorCode = ext2.ErrorCode.codec().decode(r);
+                break;
+              }
+              case 7: {
+                obj.error = r.string();
+                break;
+              }
+              case 8: {
+                obj.providerTime = r.int64();
+                break;
+              }
+              case 9: {
+                obj.retryAfterMs = r.int64();
+                break;
+              }
+              default: {
+                r.skipType(tag & 7);
+                break;
+              }
+            }
+          }
+          return obj;
+        }, function* (r, length, prefix, opts = {}) {
+          const obj = {
+            scopes: 0
+          };
+          const end = length == null ? r.len : r.pos + length;
+          if (prefix !== ".") {
+            yield {
+              field: prefix.endsWith(".") ? prefix.substring(0, prefix.length - 1) : prefix,
+              type: "start",
+              message: "ext.SignInResponse"
+            };
+          }
+          while (r.pos < end) {
+            const tag = r.uint32();
+            switch (tag >>> 3) {
+              case 1: {
+                yield {
+                  field: `${prefix}status`,
+                  value: ext2.SignInResponse.Status.codec().decode(r)
+                };
+                break;
+              }
+              case 2: {
+                yield {
+                  field: `${prefix}signInId`,
+                  value: r.string()
+                };
+                break;
+              }
+              case 3: {
+                yield {
+                  field: `${prefix}nonce`,
+                  value: r.bytes()
+                };
+                break;
+              }
+              case 4: {
+                yield {
+                  field: `${prefix}proof`,
+                  value: r.bytes()
+                };
+                break;
+              }
+              case 5: {
+                if (opts.limits?.scopes != null && obj.scopes === opts.limits.scopes) {
+                  throw new MaxLengthError('Streaming decode error - repeated field "scopes" had too many elements');
+                }
+                yield {
+                  field: `${prefix}scopes[]`,
+                  index: obj.scopes,
+                  value: r.string()
+                };
+                obj.scopes++;
+                break;
+              }
+              case 6: {
+                yield {
+                  field: `${prefix}errorCode`,
+                  value: ext2.ErrorCode.codec().decode(r)
+                };
+                break;
+              }
+              case 7: {
+                yield {
+                  field: `${prefix}error`,
+                  value: r.string()
+                };
+                break;
+              }
+              case 8: {
+                yield {
+                  field: `${prefix}providerTime`,
+                  value: r.int64()
+                };
+                break;
+              }
+              case 9: {
+                yield {
+                  field: `${prefix}retryAfterMs`,
+                  value: r.int64()
+                };
+                break;
+              }
+              default: {
+                r.skipType(tag & 7);
+                break;
+              }
+            }
+          }
+          if (prefix !== ".") {
+            yield {
+              field: prefix.endsWith(".") ? prefix.substring(0, prefix.length - 1) : prefix,
+              type: "end",
+              message: "ext.SignInResponse"
+            };
+          }
+        });
+      }
+      return _codec2;
+    };
+    function encode2(obj) {
+      return encodeMessage(obj, SignInResponse2.codec());
+    }
+    SignInResponse2.encode = encode2;
+    function decode2(buf, opts) {
+      return decodeMessage(buf, SignInResponse2.codec(), opts);
+    }
+    SignInResponse2.decode = decode2;
+    function stream2(buf, opts) {
+      return streamMessage(buf, SignInResponse2.codec(), opts);
+    }
+    SignInResponse2.stream = stream2;
+  })(SignInResponse = ext2.SignInResponse || (ext2.SignInResponse = {}));
   let _codec;
   ext2.codec = () => {
     if (_codec == null) {

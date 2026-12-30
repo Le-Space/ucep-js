@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// UCEP: the Universal Connectivity Extension Protocol, wire revision 2.
+// UCEP: the Universal Connectivity Extension Protocol, wire revision 3.
 // Spec: https://github.com/Le-Space/ucep-spec
 
 export { createProvider } from './provider.js';
@@ -25,12 +25,22 @@ export {
 	wrapInLink
 } from './links.js';
 export {
+	STATEMENT_SECONDS,
 	inBandTranscript,
 	invitationTranscript,
 	pairingProof,
+	parseStatement,
+	replaceProof,
+	replacedProof,
 	shortAuthString,
+	signInAsk,
+	signInProofA,
+	signInProofC,
+	signInProofP,
+	signInTranscript,
+	statementText,
 	transcriptHash
 } from './transcript.js';
-export { canonicalDidKey, parseDidKey, verifyDidProof } from './did.js';
+export { canonicalDidKey, checkStatement, parseDidKey, verifyDidProof } from './did.js';
 export { memoryStore } from './store.js';
 export { ext as messages } from './pb/messages.js';
