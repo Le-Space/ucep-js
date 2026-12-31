@@ -36,6 +36,15 @@ const MAX_ADDRS = 6;
 const MAX_WAIT_MS = 60_000;
 
 /**
+ * A signal that ends with either.
+ *
+ * @param {AbortSignal | undefined} signal the caller's
+ * @param {AbortSignal} limit
+ */
+export const both = (signal, limit) =>
+	signal ? (AbortSignal.any?.([signal, limit]) ?? signal) : limit;
+
+/**
  * @typedef {object} GrantAddress where a grant was proved (§6.5)
  * @property {string} peerId
  * @property {string[]} addrs multiaddrs, the last one that worked first
@@ -411,6 +420,9 @@ export function createSignIn({
 			nonceC
 		};
 		state.pending = null;
+		const proof = await signInProofA(secret, signInAsk(lines));
+		// When its time is over the stream is reset, and no later answer to this request is taken.
+		const limit = AbortSignal.timeout(TIMEOUTS.firstAnswer);
 		const res = await send(
 			connection,
 			protocol,
@@ -419,11 +431,11 @@ export function createSignIn({
 					extensionId: grant.extensionId,
 					grantId: grant.grantId,
 					nonce: nonceC,
-					proof: await signInProofA(secret, signInAsk(lines)),
+					proof,
 					timestamp: BigInt(now())
 				}
 			},
-			{ signal }
+			{ signal: both(signal, limit) }
 		);
 		const a = res.signIn;
 		if (a?.status === 'DENIED' && a.errorCode === 'SIGN_IN_FAILED') return { outcome: 'refused' };
@@ -474,11 +486,7 @@ export function createSignIn({
 			}
 			tries++;
 			const limit = AbortSignal.timeout(quick ? TIMEOUTS.online : TIMEOUTS.answer);
-			const connection = await connect(
-				peerId,
-				addrs,
-				signal ? (AbortSignal.any?.([signal, limit]) ?? signal) : limit
-			);
+			const connection = await connect(peerId, addrs, both(signal, limit));
 			// The dial may be by an address only: the key at the other end counts.
 			if (connection.remotePeer.toString() !== peerId) throw notProved(grant, peerId);
 			const state = stateOf(connection, grant.extensionId);

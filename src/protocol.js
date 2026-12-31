@@ -127,8 +127,16 @@ export function isLimited(connection) {
 	return BigInt(limits.bytes) < BigInt(RELAY_BUDGET);
 }
 
-/** Timeouts of ucep.md §5, in ms. */
-export const TIMEOUTS = Object.freeze({ read: 10_000, answer: 60_000, online: 15_000 });
+/**
+ * Timeouts of ucep.md §5, in ms, and `firstAnswer`: how long a consumer waits for the first answer
+ * of a sign-in, from a peer that proved nothing yet (ucep-auth.md §6.3, RECOMMENDED: 10 seconds).
+ */
+export const TIMEOUTS = Object.freeze({
+	read: 10_000,
+	answer: 60_000,
+	online: 15_000,
+	firstAnswer: 10_000
+});
 
 /**
  * `/uc/extension/invoice/0.1.0`

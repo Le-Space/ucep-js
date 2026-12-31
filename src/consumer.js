@@ -13,7 +13,7 @@ import { peerIdFromString } from '@libp2p/peer-id';
 import { multiaddr } from '@multiformats/multiaddr';
 import { pbStream } from '@libp2p/utils';
 
-import { NotSent, createSignIn, hasSecret, shownGrant } from './consumer-sign-in.js';
+import { NotSent, both, createSignIn, hasSecret, shownGrant } from './consumer-sign-in.js';
 import { fromHex, randomBytes, toBase64url, toHex } from './crypto.js';
 import { canonicalDidKey } from './did.js';
 import { parseInvitation, parseProviderInput } from './links.js';
@@ -32,7 +32,7 @@ import {
 	statedLimits
 } from './protocol.js';
 import { provesReplaced } from './sign-in.js';
-import { createStatements } from './statements.js';
+import { createStatements, until } from './statements.js';
 import { memoryStore } from './store.js';
 import {
 	inBandCommitment,
@@ -50,8 +50,15 @@ const CHECK_INTERVAL_MS = 60_000;
  * relay. The try runs beside the calls: none waits for it.
  */
 const UPGRADE_INTERVAL_MS = 60_000;
-/** How often the request of a pairing is repeated when its answer was lost (ucep-auth.md §2.1). */
-const LOST_ANSWERS = 5;
+/**
+ * How long a pairing at a provider that offers sign-in is asked for when nobody answers
+ * (ucep-auth.md §5): this long after step 1 in-band, and this long after the end of the invitation.
+ * Until then a grant may wait to be fetched, or its answer be repeated.
+ */
+const ASK_IN_BAND_MS = 6 * 60_000;
+const ASK_PAST_INVITATION_MS = 4 * 60_000;
+/** The longest pause between two of those requests: a grant waits for 2 minutes only. */
+const MAX_ASK_PAUSE_MS = 5_000;
 /** What `withProvider` is told when the connection holds no session, although it signed in. */
 const AGAIN = Symbol('again');
 
@@ -653,8 +660,14 @@ export function createConsumer({
 		return g;
 	}
 
-	/** @param {number} ms */
-	const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+	/** @param {number} ms @param {AbortSignal} [signal] ends the wait, with its reason */
+	async function wait(ms, signal) {
+		/** @type {any} */ let timer;
+		const over = new Promise((resolve) => {
+			timer = setTimeout(resolve, ms);
+		});
+		await until(over, signal).finally(() => clearTimeout(timer));
+	}
 
 	/**
 	 * Dial a peer and wait until identify has told its protocols.
@@ -936,25 +949,32 @@ export function createConsumer({
 	/**
 	 * Send the PairRequest, and the same one again after each PENDING, until it is decided.
 	 *
+	 * A provider that offers sign-in makes the grant when this fetches it, and keeps the approval for
+	 * 2 minutes (ucep-auth.md §2.1). This cannot know when the human approved, so there it asks until
+	 * it is answered, also when a stream or a connection broke in between (§5).
+	 *
 	 * @param {string} peer
 	 * @param {string} protocol
 	 * @param {any} request
-	 * @param {{ timeoutMs: number, repeat: boolean, onPending?: () => void }} options `repeat`: this
-	 *   provider answers a repeat of the granted request once more (§2.1), so an answer that was
-	 *   lost is asked for again
+	 * @param {{ timeoutMs: number, askUntil: number | null, signal?: AbortSignal, onPending?: () => void }} options
+	 *   `askUntil`: ms, when this gives up while nobody answers; null at a provider that does not offer
+	 *   sign-in, where a lost answer is lost and `timeoutMs` holds
 	 * @returns {Promise<any>} the GRANTED
 	 */
-	async function decided(peer, protocol, request, { timeoutMs, repeat, onPending }) {
-		const until = now() + timeoutMs;
+	async function decided(peer, protocol, request, { timeoutMs, askUntil, signal, onPending }) {
+		const waitUntil = now() + timeoutMs;
 		let lost = 0;
 		for (;;) {
+			signal?.throwIfAborted();
 			/** @type {any} */ let p;
 			try {
-				p = pairResult(await exchange(peer, protocol, request));
+				const limit = AbortSignal.timeout(TIMEOUTS.answer);
+				p = pairResult(await exchange(peer, protocol, request, { signal: both(signal, limit) }));
 				lost = 0;
 			} catch (error) {
-				if (!repeat || error instanceof UcepError || ++lost > LOST_ANSWERS) throw error;
-				await wait(signInPauseMs * lost);
+				signal?.throwIfAborted();
+				if (askUntil === null || error instanceof UcepError || now() >= askUntil) throw error;
+				await wait(Math.min(signInPauseMs * ++lost, MAX_ASK_PAUSE_MS), signal);
 				continue;
 			}
 			if (p.status === 'GRANTED') return p;
@@ -963,8 +983,11 @@ export function createConsumer({
 				throw new UcepError(code, p.error || code);
 			}
 			onPending?.();
-			if (now() > until) throw new UcepError('PAIRING_UNKNOWN', 'no answer in time');
-			await wait(Number(p.retryAfterMs || 1000n));
+			const pause = Number(p.retryAfterMs || 1000n);
+			if (askUntil === null && now() > waitUntil) {
+				throw new UcepError('PAIRING_UNKNOWN', 'no answer in time');
+			}
+			await wait(askUntil === null ? pause : Math.min(pause, MAX_ASK_PAUSE_MS), signal);
 		}
 	}
 
@@ -1096,13 +1119,18 @@ export function createConsumer({
 	 *
 	 * @param {string} peer
 	 * @param {string} extensionId
-	 * @param {{ scopes: string[], onCode: (sas: string) => void, timeoutMs?: number, replace?: string | false }} options
+	 * @param {{ scopes: string[], onCode: (sas: string) => void, timeoutMs?: number, signal?: AbortSignal, replace?: string | false }} options
+	 *   `timeoutMs`, `signal`: as with an invitation
 	 *   `replace`: as with an invitation, but a grant is named only at the PeerId at which it was
 	 *   paired; elsewhere it takes an invitation (§5.3). After a pairing that failed this starts no
 	 *   other one: the app's user does (§5.2 step 3).
 	 * @returns {Promise<Paired>}
 	 */
-	async function pairInBand(peer, extensionId, { scopes, onCode, timeoutMs = 120_000, replace }) {
+	async function pairInBand(
+		peer,
+		extensionId,
+		{ scopes, onCode, timeoutMs = 120_000, signal, replace }
+	) {
 		const bound = boundDid();
 		const protocol = await protocolOf(peer, extensionId);
 		// What the provider says now: it may have begun to offer sign-in since it was met.
@@ -1126,6 +1154,7 @@ export function createConsumer({
 			const code = errorCodeOf(first.errorCode, 'PAIRING_DENIED');
 			throw new UcepError(code, first.error || code);
 		}
+		const askUntil = offered ? now() + ASK_IN_BAND_MS : null;
 		const transcript = inBandTranscript({
 			extensionId,
 			pairingId: first.pairingId,
@@ -1152,7 +1181,7 @@ export function createConsumer({
 			}
 		};
 		onCode(shortAuthString(hash));
-		const p = await decided(peer, protocol, reveal, { timeoutMs, repeat: offered });
+		const p = await decided(peer, protocol, reveal, { timeoutMs, askUntil, signal });
 		return keep({ peer, extensionId, p, offered, named, transcript });
 	}
 
@@ -1316,7 +1345,12 @@ export function createConsumer({
 		 * statement and for the binding (§6.4).
 		 *
 		 * @param {string} text the invitation URI or link
-		 * @param {{ scopes?: string[], onCode?: (sas: string) => void, timeoutMs?: number, replace?: string | false, copied?: boolean }} [options]
+		 * @param {{ scopes?: string[], onCode?: (sas: string) => void, timeoutMs?: number, signal?: AbortSignal, replace?: string | false, copied?: boolean }} [options]
+		 *   `signal`: for the app's user to end the pairing; what the provider's human approves after
+		 *   that is not fetched, and nothing is granted.
+		 *   `timeoutMs`: how long to wait for the human at a provider that does not offer sign-in. At
+		 *   one that does, this asks until it is answered; when nobody answers, until 4 minutes after
+		 *   the invitation's end, in-band until 6 minutes after the start (ucep-auth.md §5).
 		 *   `replace`: the `grantId` of a grant to sign in to that this pairing takes the place of
 		 *   (§5.3), for more scopes, a later expiry or a new secret; the provider's human confirms
 		 *   it. Without it: the one such grant this consumer holds for the invitation's PeerId.
@@ -1329,7 +1363,7 @@ export function createConsumer({
 		 */
 		async pairWithInvitation(
 			text,
-			{ scopes, onCode, timeoutMs = 120_000, replace, copied = false } = {}
+			{ scopes, onCode, timeoutMs = 120_000, signal, replace, copied = false } = {}
 		) {
 			const inv = parseInvitation(text);
 			if (Math.floor(now() / 1000) > inv.expiresAt) throw new UcepError('INVITATION_EXPIRED');
@@ -1380,7 +1414,11 @@ export function createConsumer({
 			let told = false;
 			const options = {
 				timeoutMs,
-				repeat: offered,
+				// Not by the invitation's end alone: the clocks of two devices differ.
+				askUntil: offered
+					? Math.max(inv.expiresAt * 1000 + ASK_PAST_INVITATION_MS, now() + ASK_IN_BAND_MS)
+					: null,
+				signal,
 				onPending: () => {
 					if (!told) onCode?.(shortAuthString(hash));
 					told = true;

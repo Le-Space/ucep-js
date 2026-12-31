@@ -738,9 +738,11 @@ describe('the human decides about what was shown', () => {
 		assert.equal((await ask(repeat)).status, 'PENDING');
 		const inv = /** @type {any} */ (await s.store.invitations.get(invitationId));
 		assert.equal(inv.failures, 0, 'none of them is a failed request');
-		const grant = await s.provider.approve(invitationId, { code: detail.sas });
-		assert.equal(grant?.did, key.did);
-		assert.equal((await ask(repeat)).grantId, grant?.grantId);
+		await s.provider.approve(invitationId, { code: detail.sas });
+		const { grantId } = await ask(repeat);
+		const [grant] = await s.provider.grants();
+		assert.equal(grant.did, key.did);
+		assert.equal(grant.grantId, grantId);
 		assert.equal(s.seen.events.filter((e) => e.type === 'pairing:pending').length, 1);
 		await s.provider.stop();
 	});
@@ -871,7 +873,7 @@ describe('the human decides about what was shown', () => {
 });
 
 describe('two pairings that name one grant', () => {
-	test('the first that is granted replaces it, the other is refused, also when both are approved at once', async () => {
+	test('the first that is fetched replaces it, the other is refused, also when both come at once', async () => {
 		// A store that takes its time, as one on a disk does.
 		const slow = () => {
 			const store = memoryStore();
@@ -905,13 +907,16 @@ describe('two pairings that name one grant', () => {
 			const { sas } = s.seen.events.findLast((e) => e.type === 'pairing:pending').detail;
 			pending.push({ invitationId, sas, named });
 		}
-		const results = await Promise.allSettled(
-			pending.map((p) => s.provider.approve(p.invitationId, { code: p.sas }))
+		await Promise.all(pending.map((p) => s.provider.approve(p.invitationId, { code: p.sas })));
+		assert.deepEqual(
+			(await s.provider.grants()).map((g) => g.grantId),
+			[grant.grantId]
 		);
-		assert.deepEqual(results.map((r) => r.status).sort(), ['fulfilled', 'rejected']);
+		const connections = [await connect(), await connect()];
+		const answers = await Promise.all(
+			pending.map(async (p, i) => (await send(connections[i], { pair: p.named })).pair)
+		);
 		assert.equal((await s.provider.grants()).length, 1);
-		const answers = [];
-		for (const p of pending) answers.push((await send(await connect(), { pair: p.named })).pair);
 		assert.deepEqual(answers.map((x) => x.errorCode).sort(), [
 			'ERROR_UNSPECIFIED',
 			'REPLACE_REFUSED'
@@ -933,15 +938,7 @@ describe('an approval that comes late', () => {
 		return { ...s, ask, approve: () => s.provider.approve(invitationId, { code: sas }) };
 	}
 
-	test('while the app asks: the grant is there at once', async () => {
-		const s = await waiting();
-		const grant = await s.approve();
-		assert.equal((await s.provider.grants())[0].grantId, grant?.grantId);
-		assert.equal((await s.ask()).grantId, grant?.grantId);
-		await s.provider.stop();
-	});
-
-	test('when the app has not asked for minutes: no grant until it asks again, within two minutes', async () => {
+	test('no grant until the app asks again, within two minutes', async () => {
 		for (const [later, answer] of /** @type {[number, string][]} */ ([
 			[119_000, 'GRANTED'],
 			[121_000, 'DENIED']
@@ -955,8 +952,10 @@ describe('an approval that comes late', () => {
 			assert.equal(got.status, answer);
 			if (answer === 'DENIED') assert.equal(got.errorCode, 'INVITATION_USED');
 			assert.equal((await s.provider.grants()).length, answer === 'GRANTED' ? 1 : 0);
-			// The time counts from the approval, not from the first answer.
+			// The answer is repeated for two minutes of its own, from the grant.
 			s.clock.ahead += 2_000;
+			assert.equal((await s.ask()).status, answer);
+			s.clock.ahead += 119_000;
 			assert.equal((await s.ask()).errorCode, 'INVITATION_USED');
 			await s.provider.stop();
 		}

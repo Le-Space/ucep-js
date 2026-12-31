@@ -28,6 +28,7 @@ import {
 	appKey,
 	node,
 	passkey,
+	shortLimits,
 	shortWaits,
 	until
 } from './helpers/sign-in.js';
@@ -148,8 +149,20 @@ const manifestAnswer = (more = {}) => ({
 	}
 });
 
+/** How many pairings a provider has shown so far. @type {WeakMap<any, number>} */
+const shownBy = new WeakMap();
+const pendingAt = async (/** @type {any} */ provider) => {
+	if (!shownBy.has(provider)) {
+		shownBy.set(provider, 0);
+		provider.events.addEventListener('pairing:pending', () =>
+			shownBy.set(provider, (shownBy.get(provider) ?? 0) + 1)
+		);
+	}
+	return shownBy.get(provider) ?? 0;
+};
+
 describe('pairing with a provider that offers sign-in', () => {
-	test('in-band, with a passkey; the grant is there when the human approves', async () => {
+	test('in-band, with a passkey', async () => {
 		const { provider } = await serve({ signIn: true });
 		const { consumer } = await app();
 		await consumer.addProvider(providerNode.getMultiaddrs()[0].toString());
@@ -160,7 +173,7 @@ describe('pairing with a provider that offers sign-in', () => {
 		assert.equal(shown.codes.length, 1);
 		assert.equal(shown.pending[0].replaces, '');
 		assert.deepEqual(await consumer.call(peer(), 'invoice', 'status'), { state: 'created' });
-		// the window closed after the first grant
+		// the window closed after the first approval
 		await assert.rejects(
 			consumer.pairInBand(peer(), 'invoice', { scopes: [READ], onCode, replace: false }),
 			refusal('PAIRING_DISABLED')
@@ -183,6 +196,105 @@ describe('pairing with a provider that offers sign-in', () => {
 		assert.equal((await provider.grants()).length, 1);
 		assert.equal((await provider.grants())[0].grantId, grant.grantId);
 		assert.deepEqual(await consumer.call(peer(), 'invoice', 'status'), { state: 'created' });
+	});
+
+	test('it is asked for until somebody answers: the provider was away when its human approved', async () => {
+		for (const inBand of [false, true]) {
+			const { provider } = await serve({ signIn: true, confirmInvitations: true });
+			const { consumer } = await app();
+			await consumer.addProvider(providerNode.getMultiaddrs()[0].toString());
+			/** @type {string} */ let code = '';
+			const onCode = (/** @type {string} */ sas) => (code = sas);
+			let away = false;
+			let lost = 0;
+			// Its streams break from the approval on, and nine more requests are lost.
+			provider.events.addEventListener('pairing:pending', async (/** @type {any} */ e) => {
+				await until(() => code === e.detail.sas);
+				away = true;
+				await provider.approve(e.detail.id, { code });
+			});
+			const patched = new Set();
+			const breaks = () => {
+				for (const c of consumerNode.getConnections()) {
+					if (patched.has(c)) continue;
+					patched.add(c);
+					const newStream = c.newStream.bind(c);
+					c.newStream = async (/** @type {any[]} */ ...args) => {
+						if (away && ++lost <= 9) {
+							c.abort(new Error('suspended'));
+							throw new Error('suspended');
+						}
+						return newStream(...args);
+					};
+				}
+			};
+			breaks();
+			consumerNode.addEventListener('connection:open', breaks);
+			const grant = inBand
+				? (provider.openPairingWindow(),
+					await consumer.pairInBand(peer(), 'invoice', { scopes: [READ], onCode }))
+				: await consumer.pairWithInvitation(
+						(await provider.createInvitation({ scopes: [READ] })).uri,
+						{ onCode }
+					);
+			consumerNode.removeEventListener('connection:open', breaks);
+			assert.ok(lost > 9, String(lost));
+			assert.deepEqual(
+				(await provider.grants()).map((g) => g.grantId),
+				[grant.grantId]
+			);
+			await consumer.stop();
+			await provider.stop();
+		}
+	});
+
+	test('… and given up when nobody answers for long, or when its user ends it', async () => {
+		for (const [name, inBand, minutes] of /** @type {[string, boolean, number][]} */ ([
+			['in-band: six minutes after the start', true, 6],
+			['with an invitation: four minutes after its end', false, 14]
+		])) {
+			const clock = { ahead: 0 };
+			const { provider } = await serve({ signIn: true, confirmInvitations: true });
+			const { consumer } = await app({ now: () => Date.now() + clock.ahead });
+			await consumer.addProvider(providerNode.getMultiaddrs()[0].toString());
+			const pair = async (/** @type {any} */ options) => {
+				if (inBand) {
+					provider.openPairingWindow();
+					return consumer.pairInBand(peer(), 'invoice', { scopes: [READ], ...options });
+				}
+				const { uri } = await provider.createInvitation({ scopes: [READ] });
+				return consumer.pairWithInvitation(uri, options);
+			};
+			await pendingAt(provider);
+			/** @type {any} */ let over;
+			const asking = pair({ onCode: () => {} }).catch((e) => (over = e));
+			await until(async () => (await pendingAt(provider)) > 0);
+			await provider.stop();
+			clock.ahead = minutes * 60_000 - 5_000;
+			await new Promise((r) => setTimeout(r, 1500));
+			assert.equal(over, undefined, name);
+			clock.ahead = minutes * 60_000 + 1_000;
+			await asking;
+			assert.ok(over instanceof Error, name);
+
+			clock.ahead = 0;
+			await provider.start();
+			const user = new AbortController();
+			/** @type {any} */ let shown;
+			provider.events.addEventListener('pairing:pending', (/** @type {any} */ e) => {
+				shown = e.detail;
+			});
+			const ended = pair({ onCode: () => {}, signal: user.signal });
+			await until(() => shown);
+			user.abort(new Error('ended by its user'));
+			await assert.rejects(ended, /ended by its user/, name);
+			// What the human approves now is not fetched, and nothing was granted.
+			await provider.approve(shown.id, { code: shown.sas });
+			await new Promise((r) => setTimeout(r, 1200));
+			assert.deepEqual(await provider.grants(), [], name);
+			await consumer.stop();
+			await provider.stop();
+		}
 	});
 
 	test('a consumer that cannot sign in is told so, before anything is asked', async () => {
@@ -646,6 +758,32 @@ describe('pairing again', () => {
 			...[25_000, 25_000, 25_000, 25_000]
 		]);
 		assert.equal(key.prompts, before);
+		assert.equal((await consumer.grants()).length, 1);
+	});
+
+	test('a peer that says nothing gets ten seconds, and nothing it says later counts', async (t) => {
+		const { provider } = await serve({ signIn: true });
+		const { consumer } = await app();
+		const { uri } = await provider.createInvitation({ scopes: [READ] });
+		await consumer.pairWithInvitation(uri);
+		await provider.stop();
+		/** @type {string[]} */ const ends = [];
+		await providerNode.handle(PROTOCOL, async (/** @type {any} */ stream) => {
+			await pbStream(stream).read(messages.Request);
+			stream.addEventListener('close', () => ends.push(stream.status), { once: true });
+		});
+		// The minute a provider has for any other answer stays what it is.
+		shortLimits(t, (ms) => ms === 10_000);
+		const from = Date.now();
+		const waits = shortWaits(t, (ms) => ms === 60_000);
+		await assert.rejects(consumer.call(peer(), 'invoice', 'status'), (e) => {
+			assert.equal(/** @type {any} */ (e).signIn?.proved, false);
+			return refusal('SIGN_IN_FAILED')(e);
+		});
+		assert.ok(Date.now() - from < 30_000, 'not a minute each');
+		await until(() => ends.length === 3);
+		assert.deepEqual(ends, ['reset', 'reset', 'reset']);
+		assert.deepEqual(waits, [], 'the time it waits for an answer is no pause');
 		assert.equal((await consumer.grants()).length, 1);
 	});
 

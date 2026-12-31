@@ -179,6 +179,24 @@ export function shortWaits(t, isOne) {
 }
 
 /**
+ * Let the time limits that `isOne` picks end after 50 ms, and note them.
+ *
+ * @param {any} t the test @param {(ms: number) => boolean} isOne
+ * @returns {number[]} the limits so far, ms
+ */
+export function shortLimits(t, isOne) {
+	const real = AbortSignal.timeout;
+	/** @type {number[]} */ const limits = [];
+	t.after(() => (AbortSignal.timeout = real));
+	AbortSignal.timeout = (ms) => {
+		if (!isOne(ms)) return real.call(AbortSignal, ms);
+		limits.push(ms);
+		return real.call(AbortSignal, 50);
+	};
+	return limits;
+}
+
+/**
  * One message on this very connection, and the answer.
  *
  * @param {any} connection @param {any} request
