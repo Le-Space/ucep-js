@@ -31,6 +31,7 @@ import {
 /** @type {any} */ let consumerNode;
 /** @type {any} */ let otherNode;
 /** @type {any} */ let thirdNode;
+/** @type {any} */ let fourthNode;
 /** @type {Awaited<ReturnType<typeof passkey>>} */ let key;
 
 before(async () => {
@@ -38,11 +39,13 @@ before(async () => {
 	consumerNode = await node('consumer');
 	otherNode = await node('other');
 	thirdNode = await node('third');
+	fourthNode = await node('fourth');
 	key = await passkey();
 });
 
 after(async () => {
-	await Promise.all([providerNode, consumerNode, otherNode, thirdNode].map((n) => n.stop()));
+	const all = [providerNode, consumerNode, otherNode, thirdNode, fourthNode];
+	await Promise.all(all.map((n) => n.stop()));
 });
 
 const me = (from = consumerNode) => from.peerId.toString();
@@ -271,6 +274,81 @@ describe('in-band: what is committed to in step 1', () => {
 			}
 			refused((await s.inBand()).first, 'RATE_LIMITED');
 			assert.equal(usedUp.length, 2);
+		});
+	}
+});
+
+describe('in-band: three pairings that wait keep a further one out', () => {
+	for (const [name, signIn] of KINDS) {
+		/** @param {any} t */
+		async function crowded(t) {
+			const s = await serve(t, { signIn });
+			/** What the app was told. @type {any[]} */ const told = [];
+			for (const type of ['pairing:waiting-full', 'pairing:window-used-up']) {
+				s.provider.events.addEventListener(type, (/** @type {any} */ e) =>
+					told.push([type, e.detail])
+				);
+			}
+			return { ...s, told };
+		}
+		const full = (/** @type {number} */ shown) => ['pairing:waiting-full', { waiting: 3, shown }];
+
+		test(`${name}: the human is told, once per window`, async (t) => {
+			const s = await crowded(t);
+			s.provider.openPairingWindow();
+			const mine = await s.inBand();
+			const shown = await s.inBand({ from: otherNode });
+			await ask(mine.reveal);
+			await ask(shown.reveal, otherNode);
+			assert.equal((await s.inBand({ from: thirdNode })).first.status, 'PENDING');
+			// Not kept out by the others: one that waits already, and one refused for its scopes.
+			refused((await s.inBand()).first, 'RATE_LIMITED');
+			const scopes = ['invoice:document:write'];
+			refused((await s.inBand({ from: fourthNode, scopes })).first, 'SCOPE_NOT_OFFERED');
+			assert.deepEqual(s.told, []);
+
+			refused((await s.inBand({ from: fourthNode })).first, 'RATE_LIMITED');
+			assert.deepEqual(s.told, [full(2)]);
+			refused((await s.inBand({ from: fourthNode })).first, 'RATE_LIMITED');
+			assert.equal(s.told.length, 1);
+
+			// The human declines one they do not know, and the app they started gets in.
+			await s.provider.deny(shown.first.pairingId);
+			const late = await s.inBand({ from: fourthNode });
+			assert.equal((await ask(late.reveal, fourthNode)).status, 'PENDING');
+			refused((await s.inBand({ from: otherNode })).first, 'RATE_LIMITED');
+			assert.equal(s.told.length, 1, 'the same window');
+			s.provider.openPairingWindow();
+			refused((await s.inBand({ from: otherNode })).first, 'RATE_LIMITED');
+			assert.deepEqual(s.told, [full(2), full(2)], 'what was declined does not count');
+		});
+
+		test(`${name}: also when none of the three was shown: they end by themselves`, async (t) => {
+			const s = await crowded(t);
+			s.provider.openPairingWindow(10 * 60_000);
+			for (const from of [consumerNode, otherNode, thirdNode]) await s.inBand({ from });
+			refused((await s.inBand({ from: fourthNode })).first, 'RATE_LIMITED');
+			assert.deepEqual(s.told, [full(0)]);
+			assert.deepEqual(s.pending, []);
+			s.clock.ahead = 2 * 60_000 + 1000;
+			assert.equal((await s.inBand({ from: fourthNode })).first.status, 'PENDING');
+		});
+
+		test(`${name}: in a window that is used up, only that is told`, async (t) => {
+			const s = await crowded(t);
+			s.provider.openPairingWindow();
+			for (let i = 0; i < 7; i++) {
+				const { reveal } = await s.inBand();
+				await ask({ ...reveal, label: 'Another' });
+			}
+			for (const from of [consumerNode, otherNode, thirdNode]) await s.inBand({ from });
+			refused((await s.inBand({ from: fourthNode })).first, 'RATE_LIMITED');
+			refused((await s.inBand({ from: fourthNode })).first, 'RATE_LIMITED');
+			assert.deepEqual(s.told, [['pairing:window-used-up', { started: 10 }]]);
+			// A new window lets ten more in, but the three still wait.
+			s.provider.openPairingWindow();
+			refused((await s.inBand({ from: fourthNode })).first, 'RATE_LIMITED');
+			assert.deepEqual(s.told.slice(1), [full(0)]);
 		});
 	}
 });

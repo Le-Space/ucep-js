@@ -60,6 +60,8 @@ const PENDING_MS = 2 * 60 * 1000;
 const MAX_FAILED_PAIRINGS = 5;
 /** In-band pairings started in one pairing window, whatever became of them (§5.2 step 1). */
 const MAX_IN_BAND_PER_WINDOW = 10;
+/** In-band pairings that wait at once, for step 2 or for the human (§5.2 step 1). */
+const MAX_IN_BAND_WAITING = 3;
 /**
  * libp2p node → for each extension it offers right now: what closes its window and ends its in-band
  * pairings that wait. The human of an app opens a window for one other app, whatever number of
@@ -326,6 +328,8 @@ export function createProvider({
 	let startedInWindow = 0;
 	/** Whether the app was told that this window is used up. */
 	let toldUsedUp = false;
+	/** Whether the app was told that pairings which wait keep a further one out of this window. */
+	let toldFull = false;
 	const events = new EventTarget();
 	const self = () => libp2p.peerId.toString();
 
@@ -1169,11 +1173,22 @@ export function createProvider({
 		// One that was approved or declined is not pending any more.
 		const live = [...inBand.values()].filter((p) => !p.decision);
 		const usedUp = startedInWindow >= MAX_IN_BAND_PER_WINDOW;
-		if (usedUp || live.length >= 3 || live.some((p) => p.peer === peer)) {
+		const itself = live.some((p) => p.peer === peer);
+		const full = live.length >= MAX_IN_BAND_WAITING;
+		if (usedUp || full || itself) {
 			// The human is told, once per window: an app of theirs may be among those refused.
 			if (usedUp && !toldUsedUp) {
 				toldUsedUp = true;
 				emit('pairing:window-used-up', { started: startedInWindow });
+			}
+			// Declining helps only as long as the window lets one more in. And a peer that waits
+			// already is no further app.
+			if (!usedUp && full && !itself && !toldFull) {
+				toldFull = true;
+				emit('pairing:waiting-full', {
+					waiting: live.length,
+					shown: live.filter((p) => p.stage === 'revealed').length
+				});
 			}
 			return denied('RATE_LIMITED');
 		}
@@ -1969,12 +1984,17 @@ export function createProvider({
 		 * one more is refused, the event `pairing:window-used-up` says so, for the app to tell its
 		 * human: an app of theirs may be the one that was refused.
 		 *
+		 * At most 3 pairings wait at once. When they keep a further app out, the event
+		 * `pairing:waiting-full` says so, once per window. Of its `waiting` pairings `shown` were
+		 * shown, which `deny(id)` ends; the others end by themselves within 2 minutes.
+		 *
 		 * @param {number} [ms]
 		 */
 		openPairingWindow(ms = PENDING_MS) {
 			windowUntil = now() + ms;
 			startedInWindow = 0;
 			toldUsedUp = false;
+			toldFull = false;
 		},
 
 		closePairingWindow() {

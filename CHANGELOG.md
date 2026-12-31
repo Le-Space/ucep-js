@@ -23,6 +23,7 @@ Meant for `0.3.0-draft.1`. Wire revision 3 of the specification, a draft there: 
 - **Pairing, at every provider** (ucep-auth.md §5):
   - What is granted is what the human was shown. While a pairing waits, a request that differs from it in any field but `timestamp` is refused: with an invitation as `INVITATION_USED`, and the pairing goes on; in-band as `COMMITMENT_MISMATCH`, and the pairing ends.
   - At most 10 in-band pairings are started per pairing window; the next one gets `RATE_LIMITED` until the human opens a new window. New: the event `pairing:window-used-up`, once per window, for the app to tell its human.
+  - New: the event `pairing:waiting-full`, once per window, when three in-band pairings that wait keep a further app out. The refusal itself is as before: `RATE_LIMITED`.
   - The window closes after the first approval, not after the first grant, and that approval ends every other in-band pairing that waits, with `PAIRING_UNKNOWN`. New: the event `pairing:ended` for each one that was shown, for the app to take it off the screen. Pairings with an invitation go on.
   - A repeat is answered from the state of its pairing and not checked anew. The secret of an invitation is deleted when the human decided, and when the invitation ends unused.
   - In-band, the scopes of step 2 equal those of step 1 as a list, `nonce` is 32 bytes, and a request for another extension gets `PAIRING_UNKNOWN`.
