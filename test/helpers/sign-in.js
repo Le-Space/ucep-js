@@ -360,11 +360,12 @@ export async function inBandByHand(
 		label = 'Belege (Test)',
 		signIn = true,
 		covers = signIn,
-		nonceC = randomBytes(32)
+		nonceC = randomBytes(32),
+		extensionId = 'invoice'
 	}
 ) {
 	const did = key?.did ?? '';
-	const common = { extensionId: 'invoice', scopes, label, signIn };
+	const common = { extensionId, scopes, label, signIn };
 	const first = await ask({
 		...common,
 		commitment: await inBandCommitment({ nonceC, did, signIn: covers }),
@@ -374,7 +375,7 @@ export async function inBandByHand(
 		return { first, reveal: null, transcript: new Uint8Array(), sas: '' };
 	}
 	const transcript = inBandTranscript({
-		extensionId: 'invoice',
+		extensionId,
 		pairingId: first.pairingId,
 		providerPeerId,
 		consumerPeerId,

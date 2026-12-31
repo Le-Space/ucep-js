@@ -60,6 +60,14 @@ const PENDING_MS = 2 * 60 * 1000;
 const MAX_FAILED_PAIRINGS = 5;
 /** In-band pairings started in one pairing window, whatever became of them (§5.2 step 1). */
 const MAX_IN_BAND_PER_WINDOW = 10;
+/**
+ * libp2p node → for each extension it offers right now: what closes its window and ends its in-band
+ * pairings that wait. The human of an app opens a window for one other app, whatever number of
+ * extensions theirs offers (§5.2).
+ *
+ * @type {WeakMap<object, Set<() => () => void>>}
+ */
+const offeredOn = new WeakMap();
 /** Idempotent results kept per consumer or per grant: the oldest go first. */
 const MAX_DONE_PER_PEER = 256;
 
@@ -772,7 +780,8 @@ export function createProvider({
 
 	/**
 	 * The human approved, and nothing comes of it: they are told, since they may count on a new grant,
-	 * or on the end of the one it was to replace.
+	 * or on the end of the one it was to replace. This comes before the trace of the approval is
+	 * removed: an app that ends in between tells it again, rather than never (§11).
 	 *
 	 * @param {WaitingApproval} approval
 	 * @param {'not-fetched' | 'replace-refused'} reason
@@ -781,15 +790,15 @@ export function createProvider({
 
 	/** Nobody came for it in time. Under the invitation's lock. @param {StoredInvitation} inv */
 	async function lapseInvitation(inv) {
-		await useUp(inv);
 		notGranted(approvalOf(inv), 'not-fetched');
+		await useUp(inv);
 	}
 
 	/** Nobody came for it in time. Under the pairing's lock. @param {any} p */
 	async function lapseInBand(p) {
 		inBand.delete(p.pairingId);
-		await invitations.delete(approvalKey(p.pairingId));
 		notGranted(approvalInBand(p), 'not-fetched');
+		await invitations.delete(approvalKey(p.pairingId));
 	}
 
 	/**
@@ -842,8 +851,8 @@ export function createProvider({
 		if (!noted) return;
 		const made = await wasGranted(`inb|${id}`);
 		if (!made && noted.until >= now()) return watch(noted);
-		await invitations.delete(approvalKey(id));
 		if (!made) notGranted(noted, 'not-fetched');
+		await invitations.delete(approvalKey(id));
 	}
 
 	/** Look at an approval when its time is over, also when nobody asks. @param {WaitingApproval} approval */
@@ -877,6 +886,7 @@ export function createProvider({
 	const proofNotice = (code, req) => (code === 'DID_REQUIRED' && req.did ? PROOF_NOTICE : '');
 
 	const NOT_THERE = 'The grant this pairing names is no longer there to replace';
+	const NONE_WAITS = 'No pairing waits for approval under this id';
 
 	/**
 	 * What a pairing asked for, and the bytes its proofs cover.
@@ -1051,9 +1061,8 @@ export function createProvider({
 		if (inv.decision === 'denied') return refuseInvitation(inv, 'PAIRING_DENIED');
 		const { ok, old } = await checkNamed(asked);
 		if (!ok) {
-			const refusal = await refuseInvitation(inv, 'REPLACE_REFUSED');
 			notGranted(approvalOf(inv), 'replace-refused');
-			return refusal;
+			return refuseInvitation(inv, 'REPLACE_REFUSED');
 		}
 		return fetchInvitation(inv, asked, inv.approvedScopes ?? scopes, old, gone);
 	}
@@ -1124,7 +1133,7 @@ export function createProvider({
 		// Approved already: its 2 minutes do not begin again.
 		if (inv?.state === 'pending' && inv.decision === 'approved' && answered(inv.decidedAt)) return;
 		if (!inv || inv.state === 'used' || inv.decision) {
-			throw new Error('No pairing waits for approval under this id');
+			throw new Error(NONE_WAITS);
 		}
 		if (isLate(inv)) {
 			waiting.delete(id);
@@ -1254,6 +1263,8 @@ export function createProvider({
 			};
 			const { ok, old } = await checkNamed(asked);
 			if (!ok) return failed('REPLACE_REFUSED');
+			// It ended while its proofs were checked: nothing is shown to the human any more.
+			if (inBand.get(p.pairingId) !== p) return denied('PAIRING_UNKNOWN');
 			p.asked = asked;
 			p.requestHash = requestHash;
 			p.stage = 'revealed';
@@ -1286,6 +1297,43 @@ export function createProvider({
 	}
 
 	/**
+	 * Close the window of this extension and end its in-band pairings that wait. One that was approved
+	 * or declined before keeps its answer.
+	 *
+	 * @returns {() => void} tells the app of those that its human was shown
+	 */
+	function endWaitingInBand() {
+		windowUntil = 0;
+		const waited = [...inBand.values()].filter((p) => !p.decision);
+		for (const p of waited) inBand.delete(p.pairingId);
+		return () => {
+			for (const p of waited) {
+				// Only what the human was shown can be taken off their screen.
+				if (p.stage !== 'revealed') continue;
+				emit('pairing:ended', {
+					mode: 'in-band',
+					id: p.pairingId,
+					peerId: p.peer,
+					label: p.label,
+					did: p.asked.did,
+					reason: 'another-approved'
+				});
+			}
+		};
+	}
+
+	/**
+	 * The human approved an in-band pairing: the window closes, and every other one that waits ends,
+	 * also those of the other extensions this node offers (§5.2). Their requests get
+	 * `PAIRING_UNKNOWN` from now on. In one go, with nothing awaited, so that of two approvals only
+	 * the first holds.
+	 */
+	function endOtherInBand() {
+		const all = new Set([endWaitingInBand, ...(offeredOn.get(libp2p) ?? [])]);
+		for (const tell of [...all].map((end) => end())) tell();
+	}
+
+	/**
 	 * End an in-band pairing without a grant, at a provider that offers sign-in. The refusal is given
 	 * again to the step-2 request for 2 minutes (§5.1), also past the end of the pending pairing.
 	 *
@@ -1310,16 +1358,18 @@ export function createProvider({
 	 * @param {Record<string, unknown>} decision
 	 */
 	async function approveInBand(p, decision) {
-		if (inBand.get(p.pairingId) !== p || p.expiresAt < now()) {
-			throw new Error('No pairing waits for approval under this id');
-		}
+		const waits = () => inBand.get(p.pairingId) === p && p.expiresAt >= now();
+		if (!waits()) throw new Error(NONE_WAITS);
 		if (p.decision) return;
-		if (!(await checkNamed(p.asked)).ok) {
+		const { ok } = await checkNamed(p.asked);
+		// Another one was approved in the meantime, and this one ended with that.
+		if (!waits()) throw new Error(NONE_WAITS);
+		if (!ok) {
 			await refuseInBand(p, 'REPLACE_REFUSED');
 			throw new UcepError('REPLACE_REFUSED', NOT_THERE);
 		}
 		Object.assign(p, decision, { expiresAt: now() + REPEAT_MS });
-		windowUntil = 0; // the window closes after the first approval (§5.2)
+		endOtherInBand();
 		const approval = approvalInBand(p);
 		await invitations.set(
 			approvalKey(p.pairingId),
@@ -1337,9 +1387,8 @@ export function createProvider({
 		naming(p.asked.replaceGrantId, async () => {
 			const { ok, old } = await checkNamed(p.asked);
 			if (!ok) {
-				const refusal = await refuseInBand(p, 'REPLACE_REFUSED');
 				notGranted(approvalInBand(p), 'replace-refused');
-				return refusal;
+				return refuseInBand(p, 'REPLACE_REFUSED');
 			}
 			// Nobody would read it: no grant is made, and none replaced. The next repeat gets it.
 			if (gone()) return pending();
@@ -1810,8 +1859,8 @@ export function createProvider({
 			for (const inv of /** @type {any[]} */ (await invitations.values())) {
 				if (!inv.invitationId || inv.state === 'used' || !ofThisExtension(inv)) continue;
 				if (Boolean(inv.signIn) === signIn) continue;
-				await useUp(inv);
 				if (inv.decision === 'approved') notGranted(approvalOf(inv), 'not-fetched');
+				await useUp(inv);
 			}
 			if (signIn) {
 				for (const g of await grants.values()) {
@@ -1829,10 +1878,12 @@ export function createProvider({
 			await restoreAnswers();
 			libp2p.addEventListener('connection:close', onConnectionClose);
 			await libp2p.handle(protocol, handle, { runOnLimitedConnection: true, maxInboundStreams: 8 });
+			offeredOn.set(libp2p, (offeredOn.get(libp2p) ?? new Set()).add(endWaitingInBand));
 		},
 
 		async stop() {
 			await libp2p.unhandle(protocol);
+			offeredOn.get(libp2p)?.delete(endWaitingInBand);
 			libp2p.removeEventListener('connection:close', onConnectionClose);
 			// Sessions live in memory and with their provider: nothing of them is left (§6.4).
 			for (const id of [...sessions.keys()]) endSession(id, 'stopped');
@@ -1943,6 +1994,11 @@ export function createProvider({
 		 * `REPLACE_REFUSED`, and the consumer is told the same. Until the new grant is fetched the
 		 * old one serves as before.
 		 *
+		 * The approval of an in-band pairing closes the window and ends every other in-band pairing
+		 * that waits, whichever app it is of, also at the other extensions of this node:
+		 * `pairing:ended` says so for each one that was shown, and its app starts anew. Pairings with
+		 * an invitation go on.
+		 *
 		 * @param {string} id pairingId or invitationId
 		 * @param {{ code: string, scopes?: string[] }} options
 		 * @returns {Promise<void>}
@@ -1952,7 +2008,7 @@ export function createProvider({
 			const inv = p ? null : await invitations.get(id);
 			const sas = p ? p.sas : inv?.pendingSas;
 			const offered = p ? p.scopes : (inv?.scopes ?? []);
-			if (!sas) throw new Error('No pairing waits for approval under this id');
+			if (!sas) throw new Error(NONE_WAITS);
 			if (typeof code !== 'string' || !code)
 				throw new Error('Approve with the code the other app shows');
 			if (!constantTimeEqual(new TextEncoder().encode(code), new TextEncoder().encode(sas)))
@@ -1963,8 +2019,9 @@ export function createProvider({
 			const decision = { decision: 'approved', ...(fewer ? { approvedScopes: fewer } : {}) };
 			if (!signIn) {
 				if (p) {
+					const first = !p.decision && p.expiresAt >= now();
 					Object.assign(p, decision);
-					windowUntil = 0; // the window closes after the first approval (§5.2)
+					if (first) endOtherInBand();
 				} else if (inv) await invitations.set(id, { ...inv, ...decision, secretHex: '' });
 				return;
 			}

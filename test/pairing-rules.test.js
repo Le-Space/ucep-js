@@ -30,26 +30,32 @@ import {
 /** @type {any} */ let providerNode;
 /** @type {any} */ let consumerNode;
 /** @type {any} */ let otherNode;
+/** @type {any} */ let thirdNode;
 /** @type {Awaited<ReturnType<typeof passkey>>} */ let key;
 
 before(async () => {
 	providerNode = await node('provider');
 	consumerNode = await node('consumer');
 	otherNode = await node('other');
+	thirdNode = await node('third');
 	key = await passkey();
 });
 
 after(async () => {
-	await Promise.all([providerNode.stop(), consumerNode.stop(), otherNode.stop()]);
+	await Promise.all([providerNode, consumerNode, otherNode, thirdNode].map((n) => n.stop()));
 });
 
 const me = (from = consumerNode) => from.peerId.toString();
 
-/** One PairRequest, on a connection of its own. @param {any} pair @param {any} [from] */
-async function ask(pair, from = consumerNode) {
-	const connection = await from.dial(providerNode.getMultiaddrs()[0], { force: true });
+/**
+ * One PairRequest, on a connection of its own.
+ *
+ * @param {any} pair @param {any} [from] @param {any} [to] @param {string} [protocol]
+ */
+async function ask(pair, from = consumerNode, to = providerNode, protocol = PROTOCOL) {
+	const connection = await from.dial(to.getMultiaddrs()[0], { force: true });
 	try {
-		return (await send(connection, { pair })).pair;
+		return (await send(connection, { pair }, protocol)).pair;
 	} finally {
 		await connection.close();
 	}
@@ -83,6 +89,8 @@ async function serve(t, options) {
 		came.push(e.detail)
 	);
 	provider.events.addEventListener('pairing:granted', () => came.push('granted'));
+	/** What was taken off the human's screen. @type {any[]} */ const ended = [];
+	provider.events.addEventListener('pairing:ended', (/** @type {any} */ e) => ended.push(e.detail));
 	await provider.start();
 	t.after(() => provider.stop());
 
@@ -103,7 +111,7 @@ async function serve(t, options) {
 		const record = async () => /** @type {any} */ (await store.invitations.get(invitationId));
 		return { uri, invitationId, request, record, pair: await request(more) };
 	}
-	return { provider, store, clock, pending, came, inBand, invited };
+	return { provider, store, clock, pending, came, ended, inBand, invited };
 }
 
 /** @param {any} answer @param {string} code */
@@ -726,6 +734,29 @@ describe('at a provider that offers sign-in: a grant is made when it is fetched'
 		});
 	}
 
+	test('the human is told before the trace of an approval is removed', async (t) => {
+		for (const [mode, inBand] of MODES) {
+			for (const gone of [false, true]) {
+				const s = await serve(t, { signIn: true });
+				const old = await first(s);
+				const { pair, id } = await approved(s, inBand, old);
+				/** What the store held when they were told. @type {Promise<any[]>[]} */ const at = [];
+				s.provider.events.addEventListener('pairing:not-granted', () =>
+					at.push(s.store.invitations.values())
+				);
+				if (gone) await s.provider.revoke(old.grantId);
+				else s.clock.ahead = 121_000;
+				refused(await ask(pair), gone ? 'REPLACE_REFUSED' : over(inBand));
+				const trace = (/** @type {any} */ r) =>
+					r.approval?.id === id || (r.invitationId === id && r.state === 'pending');
+				assert.equal(at.length, 1);
+				assert.ok((await at[0]).some(trace), `${mode}, ${gone}: then`);
+				assert.ok(!(await s.store.invitations.values()).some(trace), `${mode}, ${gone}: now`);
+				await s.provider.stop();
+			}
+		}
+	});
+
 	test('an approval and a restart: with an invitation it waits on, in-band it ends', async (t) => {
 		const store = { grants: memoryStore(), invitations: memoryStore() };
 		const clock = { ahead: 0 };
@@ -857,17 +888,13 @@ describe('at a provider that offers sign-in: a grant is made when it is fetched'
 		assert.deepEqual(await ids(s), [granted.grantId]);
 	});
 
-	test('in-band: the window closes at the approval, and what waits goes on', async (t) => {
+	test('in-band: an approval does not keep its peer from pairing again', async (t) => {
 		const s = await serve(t, { signIn: true });
 		s.provider.openPairingWindow();
 		const one = await s.inBand();
-		const two = await s.inBand({ from: otherNode });
 		await ask(one.reveal);
 		await s.provider.approve(one.first.pairingId, { code: one.sas });
 		refused((await s.inBand()).first, 'PAIRING_DISABLED');
-		assert.equal((await ask(two.reveal, otherNode)).status, 'PENDING');
-		await s.provider.approve(two.first.pairingId, { code: two.sas });
-		assert.equal((await ask(two.reveal, otherNode)).status, 'GRANTED');
 		// The one that was approved waits for its consumer only: another may be started.
 		s.provider.openPairingWindow();
 		assert.equal((await s.inBand()).first.status, 'PENDING');
@@ -890,6 +917,212 @@ describe('at a provider that offers sign-in: a grant is made when it is fetched'
 		await s.provider.start();
 		assert.equal((await fresh.record()).secretHex, '', 'and at a start');
 		refused(await ask(fresh.pair), 'INVITATION_EXPIRED');
+	});
+});
+
+describe('in-band: the first approval ends what else waits', () => {
+	const wrong = (/** @type {string} */ sas) => (sas === '000000' ? '000001' : '000000');
+
+	for (const [kind, signIn] of KINDS) {
+		test(`${kind}: whether it was shown or only began, and its human is told`, async (t) => {
+			const s = await serve(t, { signIn });
+			s.provider.openPairingWindow();
+			const mine = await s.inBand();
+			const shown = await s.inBand({ from: otherNode, label: 'Another app' });
+			const begun = await s.inBand({ from: thirdNode });
+			await ask(mine.reveal);
+			await ask(shown.reveal, otherNode);
+			assert.equal(s.pending.length, 2);
+
+			await assert.rejects(s.provider.approve(mine.first.pairingId, { code: '' }));
+			await assert.rejects(s.provider.approve(mine.first.pairingId, { code: wrong(mine.sas) }));
+			assert.equal((await ask(shown.reveal, otherNode)).status, 'PENDING', 'no approval yet');
+			assert.deepEqual(s.ended, []);
+
+			await s.provider.approve(mine.first.pairingId, { code: mine.sas });
+			assert.deepEqual(s.ended, [
+				{
+					mode: 'in-band',
+					id: shown.first.pairingId,
+					peerId: me(otherNode),
+					label: 'Another app',
+					did: key.did,
+					reason: 'another-approved'
+				}
+			]);
+			refused(await ask(shown.reveal, otherNode), 'PAIRING_UNKNOWN');
+			refused(await ask(begun.reveal, thirdNode), 'PAIRING_UNKNOWN');
+			assert.equal(s.pending.length, 2, 'the third one is not shown any more');
+			for (const { first, sas } of [shown, begun]) {
+				await assert.rejects(
+					s.provider.approve(first.pairingId, { code: sas }),
+					/No pairing waits/
+				);
+			}
+			refused((await s.inBand({ from: otherNode })).first, 'PAIRING_DISABLED');
+			assert.equal((await ask(mine.reveal)).status, 'GRANTED');
+			assert.equal((await s.provider.grants()).length, 1);
+			assert.equal(s.ended.length, 1);
+		});
+
+		test(`${kind}: invitations and what was decided before stay as they are`, async (t) => {
+			const s = await serve(t, { signIn });
+			const { pair, invitationId } = await s.invited();
+			await ask(pair);
+			s.provider.openPairingWindow();
+			const early = await s.inBand({ from: otherNode });
+			await ask(early.reveal, otherNode);
+			await s.provider.approve(early.first.pairingId, { code: early.sas });
+
+			s.provider.openPairingWindow();
+			const no = await s.inBand({ from: thirdNode });
+			await ask(no.reveal, thirdNode);
+			await s.provider.deny(no.first.pairingId);
+			const mine = await s.inBand();
+			await ask(mine.reveal);
+			await s.provider.approve(mine.first.pairingId, { code: mine.sas });
+
+			assert.deepEqual(s.ended, []);
+			refused(await ask(no.reveal, thirdNode), 'PAIRING_DENIED');
+			assert.equal((await ask(early.reveal, otherNode)).status, 'GRANTED');
+			assert.equal((await ask(mine.reveal)).status, 'GRANTED');
+			assert.equal((await ask(pair)).status, 'PENDING');
+
+			// Nor does the approval of an invitation end what waits in-band.
+			s.provider.openPairingWindow();
+			const next = await s.inBand({ from: otherNode });
+			await ask(next.reveal, otherNode);
+			await s.provider.approve(invitationId, { code: s.pending[0].sas });
+			assert.equal((await ask(pair)).status, 'GRANTED');
+			assert.equal((await ask(next.reveal, otherNode)).status, 'PENDING');
+			assert.deepEqual(s.ended, []);
+		});
+
+		test(`${kind}: also at the other extensions of the same node`, async (t) => {
+			const s = await serve(t, { signIn });
+			const id = 'contacts';
+			const manifest = { ...MANIFEST, id, scopes: [{ name: 'contacts:card:read' }] };
+			/** @param {any} libp2p */
+			const beside = async (libp2p) => {
+				const other = createProvider({ libp2p, manifest, commands: {}, signIn });
+				/** @type {any[]} */ const ended = [];
+				other.events.addEventListener('pairing:ended', (/** @type {any} */ e) =>
+					ended.push(e.detail.id)
+				);
+				await other.start();
+				t.after(() => other.stop());
+				other.openPairingWindow();
+				const to = (/** @type {any} */ pair) => ask(pair, otherNode, libp2p, other.protocol);
+				const pairing = await inBandByHand(to, {
+					providerPeerId: me(libp2p),
+					consumerPeerId: me(otherNode),
+					key,
+					covers: signIn,
+					extensionId: id,
+					scopes: ['contacts:card:read']
+				});
+				const again = () => to(pairing.reveal);
+				assert.equal((await again()).status, 'PENDING');
+				return { other, ended, again, id: pairing.first.pairingId };
+			};
+			const same = await beside(providerNode);
+			const elsewhere = await beside(thirdNode);
+			s.provider.openPairingWindow();
+			const mine = await s.inBand();
+			await ask(mine.reveal);
+			await s.provider.approve(mine.first.pairingId, { code: mine.sas });
+			refused(await same.again(), 'PAIRING_UNKNOWN');
+			assert.deepEqual(same.ended, [same.id]);
+			assert.equal((await elsewhere.again()).status, 'PENDING', 'another node is another provider');
+			assert.deepEqual(elsewhere.ended, []);
+			assert.equal((await ask(mine.reveal)).status, 'GRANTED');
+		});
+
+		test(`${kind}: approved twice, it ends nothing of a later window`, async (t) => {
+			const s = await serve(t, { signIn });
+			s.provider.openPairingWindow();
+			const mine = await s.inBand();
+			await ask(mine.reveal);
+			await s.provider.approve(mine.first.pairingId, { code: mine.sas });
+			s.provider.openPairingWindow();
+			const next = await s.inBand({ from: otherNode });
+			await ask(next.reveal, otherNode);
+			await s.provider.approve(mine.first.pairingId, { code: mine.sas });
+			assert.equal((await ask(next.reveal, otherNode)).status, 'PENDING');
+			assert.equal((await s.inBand({ from: thirdNode })).first.status, 'PENDING');
+		});
+
+		test(`${kind}: of two approvals at once only one holds`, async (t) => {
+			const s = await serve(t, { signIn });
+			s.provider.openPairingWindow();
+			const both = [await s.inBand(), await s.inBand({ from: otherNode })];
+			await ask(both[0].reveal);
+			await ask(both[1].reveal, otherNode);
+			const done = await Promise.allSettled(
+				both.map(({ first, sas }) => s.provider.approve(first.pairingId, { code: sas }))
+			);
+			assert.deepEqual(done.map((d) => d.status).sort(), ['fulfilled', 'rejected']);
+			const answers = [await ask(both[0].reveal), await ask(both[1].reveal, otherNode)];
+			const held = done.findIndex((d) => d.status === 'fulfilled');
+			assert.equal(answers[held].status, 'GRANTED');
+			refused(answers[1 - held], 'PAIRING_UNKNOWN');
+			assert.equal((await s.provider.grants()).length, 1);
+		});
+
+		test(`${kind}: one whose proofs are being checked is not shown`, async (t) => {
+			const s = await serve(t, { signIn });
+			s.provider.openPairingWindow();
+			const mine = await s.inBand();
+			const slow = await s.inBand({ from: otherNode });
+			await ask(mine.reveal);
+			// The approval comes between two steps of checking the other one's DID proof.
+			const { verify } = crypto.subtle;
+			t.after(() => (crypto.subtle.verify = verify));
+			let reached = false;
+			crypto.subtle.verify = async (/** @type {any[]} */ ...args) => {
+				if (!reached && args[0]?.name === 'ECDSA') {
+					reached = true;
+					await s.provider.approve(mine.first.pairingId, { code: mine.sas });
+				}
+				return /** @type {any} */ (verify).apply(crypto.subtle, args);
+			};
+			refused(await ask(slow.reveal, otherNode), 'PAIRING_UNKNOWN');
+			assert.ok(reached);
+			assert.equal(s.pending.length, 1);
+			assert.deepEqual(s.ended, [], 'the human never saw it');
+		});
+	}
+
+	test('an approval that is refused ends nothing, and one taken back brings nothing back', async (t) => {
+		const s = await serve(t, { signIn: true });
+		const { pair, invitationId } = await s.invited();
+		await ask(pair);
+		await s.provider.approve(invitationId, { code: s.pending[0].sas });
+		const grant = held(await ask(pair));
+		s.provider.openPairingWindow();
+		const naming = await s.inBand();
+		const request = {
+			...naming.reveal,
+			replaceGrantId: grant.grantId,
+			replaceProof: await replaceProof(grant.secret, naming.transcript)
+		};
+		assert.equal((await ask(request)).status, 'PENDING');
+		const other = await s.inBand({ from: otherNode });
+		await ask(other.reveal, otherNode);
+		await s.provider.revoke(grant.grantId);
+		await assert.rejects(s.provider.approve(naming.first.pairingId, { code: naming.sas }), {
+			code: 'REPLACE_REFUSED'
+		});
+		assert.equal((await ask(other.reveal, otherNode)).status, 'PENDING');
+		assert.equal((await s.inBand({ from: thirdNode })).first.status, 'PENDING', 'still open');
+
+		s.provider.openPairingWindow();
+		const mine = await s.inBand();
+		await ask(mine.reveal);
+		await s.provider.approve(mine.first.pairingId, { code: mine.sas });
+		assert.equal(await s.provider.deny(mine.first.pairingId), true);
+		refused(await ask(other.reveal, otherNode), 'PAIRING_UNKNOWN');
+		refused((await s.inBand({ from: thirdNode })).first, 'PAIRING_DISABLED');
 	});
 });
 
