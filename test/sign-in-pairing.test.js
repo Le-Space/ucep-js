@@ -297,6 +297,83 @@ describe('pairing with a provider that offers sign-in', () => {
 		}
 	});
 
+	test('its user ends it while the grant is on its way: that is kept, and nothing is lost', async () => {
+		for (const inBand of [false, true]) {
+			const { provider } = await serve({ signIn: true, confirmInvitations: true });
+			const { consumer, store } = await app();
+			await consumer.addProvider(providerNode.getMultiaddrs()[0].toString());
+			const user = new AbortController();
+			const { onCode } = human(provider);
+			/** @param {any} [options] */
+			const pair = async (options) => {
+				if (!inBand) {
+					const { uri } = await provider.createInvitation({ scopes: [READ] });
+					return consumer.pairWithInvitation(uri, { onCode, ...options });
+				}
+				provider.openPairingWindow();
+				return consumer.pairInBand(peer(), 'invoice', { scopes: [READ], onCode, ...options });
+			};
+			const old = await pair();
+			provider.events.addEventListener('pairing:granted', () => user.abort(new Error('ended')));
+			const grant = await pair({ signal: user.signal });
+			assert.ok(user.signal.aborted);
+			assert.notEqual(grant.grantId, old.grantId);
+			const held = (await provider.grants()).map((g) => g.grantId);
+			assert.deepEqual(held, [grant.grantId]);
+			const here = (await store.grants.values()).map((/** @type {any} */ g) => g.grantId);
+			assert.deepEqual(here.filter(Boolean), [grant.grantId]);
+			await consumer.stop();
+			await provider.stop();
+		}
+	});
+
+	test('… and at once elsewhere: no signature is asked for, and no answer waited for', async () => {
+		/** @type {any} */ let hangs;
+		const invitations = memoryStore();
+		const get = invitations.get.bind(invitations);
+		invitations.get = async (/** @type {string} */ id) => {
+			if (hangs) await new Promise((r) => (hangs = r));
+			return get(id);
+		};
+		const { provider } = await serve({
+			signIn: true,
+			confirmInvitations: true,
+			store: { grants: memoryStore(), invitations }
+		});
+		let signed = 0;
+		const signDid = (/** @type {any} */ hash) => {
+			signed++;
+			return key.assert(hash);
+		};
+		const { consumer } = await app({ signDid });
+		const { uri } = await provider.createInvitation({ scopes: [READ] });
+		const early = new AbortController();
+		const first = consumer.pairWithInvitation(uri, { signal: early.signal });
+		early.abort(new Error('ended early'));
+		await assert.rejects(first, /ended early/);
+		assert.equal(signed, 0);
+		// Ended before it began, and nobody is there: the dial that fails later troubles nobody.
+		await consumerNode.hangUp(providerNode.peerId);
+		await provider.stop();
+		await providerNode.stop();
+		await assert.rejects(consumer.pairWithInvitation(uri, { signal: early.signal }), /ended early/);
+		await new Promise((r) => setTimeout(r, 200));
+		await providerNode.start();
+		await provider.start();
+
+		hangs = true;
+		const late = new AbortController();
+		const second = consumer.pairWithInvitation(uri, { signal: late.signal });
+		await until(() => typeof hangs === 'function');
+		const at = Date.now();
+		late.abort(new Error('ended late'));
+		await assert.rejects(second, /ended late/);
+		assert.ok(Date.now() - at < 6_000, 'a moment, not a minute');
+		hangs();
+		await consumer.stop();
+		await provider.stop();
+	});
+
 	test('a consumer that cannot sign in is told so, before anything is asked', async () => {
 		const { provider } = await serve({ signIn: true });
 		const { consumer } = await app({ signStatement: undefined });

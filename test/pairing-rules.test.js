@@ -765,6 +765,98 @@ describe('at a provider that offers sign-in: a grant is made when it is fetched'
 		assert.ok(!left.includes('"asked"'));
 	});
 
+	/** A store that keeps nothing any more once its app has ended. */
+	function crashing() {
+		const store = { grants: memoryStore(), invitations: memoryStore() };
+		const app = { store, ended: false };
+		for (const one of [store.grants, store.invitations]) {
+			for (const name of /** @type {('set' | 'delete')[]} */ (['set', 'delete'])) {
+				const before = /** @type {any} */ (one[name].bind(one));
+				one[name] = async (/** @type {any[]} */ ...args) =>
+					app.ended ? undefined : before(...args);
+			}
+		}
+		return app;
+	}
+
+	for (const [mode, inBand] of MODES) {
+		test(`${mode}: the app ended without a stop: the human is told after its time`, async (t) => {
+			hurry(t);
+			const app = crashing();
+			const clock = { ahead: 0 };
+			const one = await serve(t, { signIn: true, store: app.store, clock });
+			const { id } = await approved(one, inBand);
+			app.ended = true;
+			await one.provider.stop();
+			app.ended = false;
+
+			clock.ahead = 1_000;
+			const two = await serve(t, { signIn: true, store: app.store, clock });
+			assert.equal((await two.provider.approvals()).length, inBand ? 0 : 1);
+			await new Promise((r) => setTimeout(r, 100));
+			assert.deepEqual(two.came, [], 'not before its time');
+			clock.ahead = 121_000;
+			await until(() => two.came.length > 0);
+			const told = two.came.map(({ id, reason, label }) => [id, reason, label]);
+			assert.deepEqual(told, [[id, 'not-fetched', one.pending[0].label]]);
+			await two.provider.stop();
+			const three = await serve(t, { signIn: true, store: app.store, clock });
+			assert.deepEqual(three.came, [], 'and once');
+			const left = await app.store.invitations.values();
+			assert.ok(!JSON.stringify(left).includes(told[0][2]), 'nothing of it is left');
+		});
+
+		test(`${mode}: … or right after it made the grant: that is not told as lapsed`, async (t) => {
+			for (const ahead of [1_000, 125_000]) {
+				const app = crashing();
+				const clock = { ahead: 0 };
+				const one = await serve(t, { signIn: true, store: app.store, clock });
+				one.provider.events.addEventListener('pairing:granted', () => (app.ended = true));
+				const { pair } = await approved(one, inBand);
+				const granted = await ask(pair);
+				await one.provider.stop();
+				app.ended = false;
+
+				clock.ahead = ahead;
+				const two = await serve(t, { signIn: true, store: app.store, clock });
+				assert.deepEqual(two.came, []);
+				assert.deepEqual(await two.provider.approvals(), []);
+				assert.deepEqual(await ids(two), [granted.grantId]);
+				if (ahead < 120_000) assert.deepEqual(await ask(pair), granted);
+				else refused(await ask(pair), over(inBand));
+				await two.provider.stop();
+			}
+		});
+	}
+
+	test('an invitation that is cancelled ends the pairing with it, and no grant', async (t) => {
+		const s = await serve(t, { signIn: true });
+		const open = await s.invited();
+		await s.provider.cancelInvitation(open.invitationId);
+		refused(await ask(open.pair), 'INVITATION_UNKNOWN');
+
+		const waits = await s.invited();
+		await ask(waits.pair);
+		await s.provider.cancelInvitation(waits.invitationId);
+		refused(await ask(waits.pair), 'INVITATION_USED');
+		await assert.rejects(
+			s.provider.approve(waits.invitationId, { code: s.pending.at(-1).sas }),
+			/No pairing waits/
+		);
+
+		const yes = await approved(s, false);
+		await s.provider.cancelInvitation(yes.id);
+		assert.deepEqual(await s.provider.approvals(), []);
+		refused(await ask(yes.pair), 'INVITATION_USED');
+		assert.deepEqual(s.came, []);
+
+		const done = await approved(s, false);
+		const granted = await ask(done.pair);
+		await s.provider.cancelInvitation(done.id);
+		assert.deepEqual(await ask(done.pair), granted, 'its answer may have been lost');
+		assert.deepEqual(await ids(s), [granted.grantId]);
+	});
+
 	test('in-band: the window closes at the approval, and what waits goes on', async (t) => {
 		const s = await serve(t, { signIn: true });
 		s.provider.openPairingWindow();

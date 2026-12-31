@@ -786,36 +786,78 @@ export function createProvider({
 	}
 
 	/** Nobody came for it in time. Under the pairing's lock. @param {any} p */
-	function lapseInBand(p) {
+	async function lapseInBand(p) {
 		inBand.delete(p.pairingId);
+		await invitations.delete(approvalKey(p.pairingId));
 		notGranted(approvalInBand(p), 'not-fetched');
 	}
 
 	/**
-	 * End an approval when its time is over, also when nobody asks. The state is read again then: its
-	 * grant may be made, or the clock was set back.
+	 * Where the approval of an in-band pairing is noted, without a secret. The pairing itself lives in
+	 * memory: after a restart the note is there to tell the human that nothing came of it (§11).
 	 *
-	 * @param {WaitingApproval} approval
+	 * @param {string} id
 	 */
-	function watch({ mode, id, until }) {
-		clearTimeout(lapses.get(id));
-		const look = async () => {
-			lapses.delete(id);
-			if (mode === 'in-band') {
-				const p = inBand.get(id);
-				if (p?.decision !== 'approved') return;
-				if (p.expiresAt < now()) lapseInBand(p);
-				else watch(approvalInBand(p));
-				return;
-			}
+	const approvalKey = (id) => `approval|${id}`;
+
+	/**
+	 * Whether the grant of a pairing was made: an app can end between that and the note that its
+	 * approval waits no more.
+	 *
+	 * @param {string} key of the pairing
+	 */
+	async function wasGranted(key) {
+		const answer = /** @type {any} */ (await invitations.get(answerKey(key)));
+		return Boolean(answer && (await heldGrant(answer.granted)));
+	}
+
+	/** @param {{ mode: string, id: string }} approval */
+	const lockOf = ({ mode, id }) => (mode === 'in-band' ? `in-band|${id}` : `invitation|${id}`);
+
+	/**
+	 * What became of an approval: its time is over, or it is looked at again when it is. Under the
+	 * lock of its pairing.
+	 *
+	 * @param {{ mode: string, id: string }} approval
+	 */
+	async function look({ mode, id }) {
+		if (mode === 'invitation') {
 			const inv = await invitations.get(id);
 			if (!inv || !isApproved(inv)) return;
-			if (answered(inv.decidedAt)) watch(approvalOf(inv));
+			if (await wasGranted(`inv|${id}`)) await useUp(inv);
+			else if (answered(inv.decidedAt)) watch(approvalOf(inv));
 			else await lapseInvitation(inv);
-		};
-		const lock = mode === 'in-band' ? `in-band|${id}` : `invitation|${id}`;
+			return;
+		}
+		const p = inBand.get(id);
+		if (p) {
+			if (p.decision !== 'approved') return;
+			if (p.expiresAt < now()) await lapseInBand(p);
+			else watch(approvalInBand(p));
+			return;
+		}
+		// Of an earlier run, whose pairings are gone. Not told before its time: with two windows of the
+		// app open, the other one may still hold the pairing.
+		const noted = /** @type {any} */ (await invitations.get(approvalKey(id)))?.approval;
+		if (!noted) return;
+		const made = await wasGranted(`inb|${id}`);
+		if (!made && noted.until >= now()) return watch(noted);
+		await invitations.delete(approvalKey(id));
+		if (!made) notGranted(noted, 'not-fetched');
+	}
+
+	/** Look at an approval when its time is over, also when nobody asks. @param {WaitingApproval} approval */
+	function watch(approval) {
+		const { id, until } = approval;
+		clearTimeout(lapses.get(id));
 		const timer = /** @type {any} */ (
-			setTimeout(() => serialized(lock, look).catch(() => {}), until - now() + 1)
+			setTimeout(
+				() => {
+					lapses.delete(id);
+					serialized(lockOf(approval), () => look(approval)).catch(() => {});
+				},
+				until - now() + 1
+			)
 		);
 		timer.unref?.();
 		lapses.set(id, timer);
@@ -823,10 +865,11 @@ export function createProvider({
 
 	/** The approvals an earlier run left: they wait on, or their time is over. */
 	async function restoreApprovals() {
-		for (const inv of await invitations.values()) {
-			if (!inv.invitationId || !ofThisExtension(inv) || !isApproved(inv)) continue;
-			if (answered(inv.decidedAt)) watch(approvalOf(inv));
-			else await lapseInvitation(inv);
+		for (const kept of /** @type {any[]} */ (await invitations.values())) {
+			if (kept.approval ? kept.forExtension !== manifest.id : !kept.invitationId) continue;
+			if (!kept.approval && !ofThisExtension(kept)) continue;
+			const approval = kept.approval ?? { mode: 'invitation', id: kept.invitationId };
+			await serialized(lockOf(approval), () => look(approval));
 		}
 	}
 
@@ -1158,7 +1201,7 @@ export function createProvider({
 		const p = inBand.get(req.pairingId);
 		if (!p) return denied('PAIRING_UNKNOWN');
 		if (p.expiresAt < now()) {
-			if (signIn && p.decision) lapseInBand(p);
+			if (signIn && p.decision) await lapseInBand(p);
 			else inBand.delete(p.pairingId);
 			return denied('PAIRING_UNKNOWN');
 		}
@@ -1249,11 +1292,12 @@ export function createProvider({
 	 * @param {any} p the pending pairing
 	 * @param {'PAIRING_DENIED' | 'REPLACE_REFUSED'} code
 	 */
-	function refuseInBand(p, code) {
+	async function refuseInBand(p, code) {
 		inBand.delete(p.pairingId);
 		const response = denied(code);
 		const { peer, requestHash = null } = p;
 		keepAnswer(`inb|${p.pairingId}`, { peer, requestHash, response, grantId: '' });
+		if (p.decision) await invitations.delete(approvalKey(p.pairingId));
 		return response;
 	}
 
@@ -1271,12 +1315,17 @@ export function createProvider({
 		}
 		if (p.decision) return;
 		if (!(await checkNamed(p.asked)).ok) {
-			refuseInBand(p, 'REPLACE_REFUSED');
+			await refuseInBand(p, 'REPLACE_REFUSED');
 			throw new UcepError('REPLACE_REFUSED', NOT_THERE);
 		}
 		Object.assign(p, decision, { expiresAt: now() + REPEAT_MS });
-		watch(approvalInBand(p));
 		windowUntil = 0; // the window closes after the first approval (§5.2)
+		const approval = approvalInBand(p);
+		await invitations.set(
+			approvalKey(p.pairingId),
+			/** @type {any} */ ({ approval, forExtension: manifest.id })
+		);
+		watch(approval);
 	}
 
 	/**
@@ -1288,7 +1337,7 @@ export function createProvider({
 		naming(p.asked.replaceGrantId, async () => {
 			const { ok, old } = await checkNamed(p.asked);
 			if (!ok) {
-				const refusal = refuseInBand(p, 'REPLACE_REFUSED');
+				const refusal = await refuseInBand(p, 'REPLACE_REFUSED');
 				notGranted(approvalInBand(p), 'replace-refused');
 				return refusal;
 			}
@@ -1296,6 +1345,7 @@ export function createProvider({
 			if (gone()) return pending();
 			const response = await grantWithSecret(`inb|${p.pairingId}`, p.asked, scopes, old);
 			inBand.delete(p.pairingId);
+			await invitations.delete(approvalKey(p.pairingId));
 			return response;
 		});
 
@@ -1796,7 +1846,7 @@ export function createProvider({
 			// approval with an invitation is stored, and waits on after the next start.
 			for (const p of signIn ? [...inBand.values()].filter((p) => p.decision) : []) {
 				await serialized(`in-band|${p.pairingId}`, async () => {
-					if (inBand.get(p.pairingId) === p) lapseInBand(p);
+					if (inBand.get(p.pairingId) === p) await lapseInBand(p);
 				});
 			}
 			inBand.clear();
@@ -1845,9 +1895,18 @@ export function createProvider({
 			return { invitationId, expiresAt, uri: encodeInvitation(invitation) };
 		},
 
-		/** @param {string} invitationId */
+		/**
+		 * Cancel an invitation, and with it the pairing that waits with it, approved or not. A grant
+		 * that was made with it stays, and so does its answer for a consumer that did not get it.
+		 *
+		 * @param {string} invitationId
+		 */
 		async cancelInvitation(invitationId) {
 			await serialized(`invitation|${invitationId}`, async () => {
+				const inv = signIn ? await invitations.get(invitationId) : null;
+				if (inv?.state === 'used') return;
+				// Its consumer still asks, and learns that it is over (§5).
+				if (inv?.state === 'pending') return useUp(inv);
 				waiting.delete(invitationId);
 				await invitations.delete(invitationId);
 			});
@@ -1967,7 +2026,7 @@ export function createProvider({
 				return serialized(`in-band|${id}`, async () => {
 					const p = inBand.get(id);
 					if (!p) return false;
-					if (signIn) refuseInBand(p, 'PAIRING_DENIED');
+					if (signIn) await refuseInBand(p, 'PAIRING_DENIED');
 					else p.decision = 'denied';
 					return true;
 				});

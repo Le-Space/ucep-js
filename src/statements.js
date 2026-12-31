@@ -59,8 +59,8 @@ export function until(promise, signal) {
 	if (!signal) return promise;
 	return new Promise((resolve, reject) => {
 		const stop = () => reject(signal.reason ?? new Error('aborted'));
-		if (signal.aborted) return stop();
-		signal.addEventListener('abort', stop, { once: true });
+		if (signal.aborted) stop();
+		else signal.addEventListener('abort', stop, { once: true });
 		promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', stop));
 	});
 }

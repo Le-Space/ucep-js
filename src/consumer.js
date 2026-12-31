@@ -947,11 +947,33 @@ export function createConsumer({
 			: {};
 
 	/**
+	 * A signal that aborts `ms` after another one did.
+	 *
+	 * @param {AbortSignal | undefined} signal @param {number} ms
+	 */
+	function shortlyAfter(signal, ms) {
+		if (!signal) return { signal: undefined, clear: () => {} };
+		const later = new AbortController();
+		/** @type {any} */ let timer;
+		const begin = () => (timer = setTimeout(() => later.abort(signal.reason), ms));
+		signal.addEventListener('abort', begin, { once: true });
+		const clear = () => {
+			clearTimeout(timer);
+			signal.removeEventListener('abort', begin);
+		};
+		return { signal: later.signal, clear };
+	}
+
+	/**
 	 * Send the PairRequest, and the same one again after each PENDING, until it is decided.
 	 *
 	 * A provider that offers sign-in makes the grant when this fetches it, and keeps the approval for
 	 * 2 minutes (ucep-auth.md §2.1). This cannot know when the human approved, so there it asks until
 	 * it is answered, also when a stream or a connection broke in between (§5).
+	 *
+	 * `signal` ends it between two requests. One that is on its way has a moment more: when it brings
+	 * the grant, the provider has made that already and ended the one it replaces, so to throw it away
+	 * would lose both.
 	 *
 	 * @param {string} peer
 	 * @param {string} protocol
@@ -967,17 +989,21 @@ export function createConsumer({
 		for (;;) {
 			signal?.throwIfAborted();
 			/** @type {any} */ let p;
+			const last = shortlyAfter(signal, TIMEOUTS.lastAnswer);
 			try {
-				const limit = AbortSignal.timeout(TIMEOUTS.answer);
-				p = pairResult(await exchange(peer, protocol, request, { signal: both(signal, limit) }));
+				const limit = both(last.signal, AbortSignal.timeout(TIMEOUTS.answer));
+				p = pairResult(await exchange(peer, protocol, request, { signal: limit }));
 				lost = 0;
 			} catch (error) {
 				signal?.throwIfAborted();
 				if (askUntil === null || error instanceof UcepError || now() >= askUntil) throw error;
 				await wait(Math.min(signInPauseMs * ++lost, MAX_ASK_PAUSE_MS), signal);
 				continue;
+			} finally {
+				last.clear();
 			}
 			if (p.status === 'GRANTED') return p;
+			signal?.throwIfAborted();
 			if (p.status !== 'PENDING') {
 				const code = errorCodeOf(p.errorCode, 'PAIRING_DENIED');
 				throw new UcepError(code, p.error || code);
@@ -1134,7 +1160,7 @@ export function createConsumer({
 		const bound = boundDid();
 		const protocol = await protocolOf(peer, extensionId);
 		// What the provider says now: it may have begun to offer sign-in since it was met.
-		const manifest = canSignIn ? await fetchManifest(peer, protocol) : null;
+		const manifest = canSignIn ? await until(fetchManifest(peer, protocol), signal) : null;
 		const offered = await offersSignIn(peer, extensionId, manifest);
 		const named = await grantToReplace(peer, extensionId, replace, { inBand: true, offered });
 		const nonceC = randomBytes(32);
@@ -1166,6 +1192,8 @@ export function createConsumer({
 			nonceP: first.nonce
 		});
 		const hash = await transcriptHash(transcript);
+		// Whoever ended it is asked for no signature.
+		signal?.throwIfAborted();
 		const reveal = {
 			pair: {
 				extensionId,
@@ -1369,7 +1397,8 @@ export function createConsumer({
 			if (Math.floor(now() / 1000) > inv.expiresAt) throw new UcepError('INVITATION_EXPIRED');
 			const bound = boundDid();
 			const requested = scopes ?? inv.scopes;
-			const { connection, protocols } = await dialIdentified(inv.providerPeerId, inv.addrs);
+			const dialled = dialIdentified(inv.providerPeerId, inv.addrs);
+			const { connection, protocols } = await until(dialled, signal);
 			// Only the peer the invitation names (§5.1, step 2).
 			if (connection.remotePeer.toString() !== inv.providerPeerId) {
 				throw new UcepError('PAIRING_PROOF_INVALID', 'another peer answered');
@@ -1378,7 +1407,10 @@ export function createConsumer({
 			const { extensionId } = inv;
 			const protocol = protocols.find((p) => parseProtocolId(p)?.extensionId === extensionId);
 			if (!protocol) throw new UcepError('UNKNOWN_EXTENSION');
-			const manifest = await fetchManifest(peer, protocol).catch(() => null);
+			const manifest = await until(
+				fetchManifest(peer, protocol).catch(() => null),
+				signal
+			);
 			if (
 				manifest &&
 				(manifest.ucepVersion < PAIRING_SINCE || !manifest.pairingModes.includes('INVITATION'))
@@ -1399,6 +1431,8 @@ export function createConsumer({
 				did: bound
 			});
 			const hash = await transcriptHash(transcript);
+			// Whoever ended it is asked for no signature.
+			signal?.throwIfAborted();
 			const pair = {
 				extensionId,
 				invitationId: inv.invitationId,

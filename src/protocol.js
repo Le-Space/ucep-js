@@ -135,7 +135,8 @@ export const TIMEOUTS = Object.freeze({
 	read: 10_000,
 	answer: 60_000,
 	online: 15_000,
-	firstAnswer: 10_000
+	firstAnswer: 10_000,
+	lastAnswer: 3_000
 });
 
 /**
