@@ -157,6 +157,8 @@ const is32 = (v) => v instanceof Uint8Array && v.length === 32;
  * @property {'approved' | 'denied'} [decision] what the human decided. With `signIn` an approved one
  *   waits until its consumer fetches the grant: until then there is none (ucep-auth.md §2.1)
  * @property {string[]} [approvedScopes]
+ * @property {{ label: string, did: string, scopes: string[], replaces: string }} [asked] with
+ *   `signIn`: what the human was shown of the pairing that waits, beside its peer and the code
  * @property {number} [decidedAt] ms, with `signIn`: when the human decided
  * @property {'PAIRING_DENIED' | 'REPLACE_REFUSED'} [refused] with `signIn`: the answer that is
  *   repeated for 2 minutes from `decidedAt`
@@ -173,6 +175,19 @@ const is32 = (v) => v instanceof Uint8Array && v.length === 32;
  * @property {string} sas six digits
  * @property {string} [replaces] with `signIn`: the grantId the new grant takes the place of, '' when
  *   it stands beside the others. The dialog says which grant that is (ucep-auth.md §5.3).
+ */
+
+/**
+ * @typedef {object} WaitingApproval with `signIn`: a pairing that was approved and has no grant yet
+ *   (ucep-auth.md §2.1)
+ * @property {'invitation' | 'in-band'} mode
+ * @property {string} id invitationId or pairingId
+ * @property {string} peerId
+ * @property {string} label
+ * @property {string} did
+ * @property {string[]} scopes the ones that were approved
+ * @property {string} replaces the grantId the new grant will take the place of, or ''
+ * @property {number} until ms: when its consumer did not come by then, nothing was granted
  */
 
 /**
@@ -292,6 +307,9 @@ export function createProvider({
 	/** invitationId → what the pending pairing asked for, for its approval */
 	/** @type {Map<string, any>} */
 	const waiting = new Map();
+	/** invitationId or pairingId → the timer that ends an approval nobody comes for */
+	/** @type {Map<string, any>} */
+	const lapses = new Map();
 	/** One pairing at a time per invitation, so it is used once. */
 	/** @type {Map<string, Promise<unknown>>} */
 	const locks = new Map();
@@ -716,9 +734,7 @@ export function createProvider({
 	async function refuseInvitation(inv, code) {
 		waiting.delete(inv.invitationId);
 		await invitations.set(inv.invitationId, {
-			...inv,
-			state: 'used',
-			secretHex: '',
+			...usedUp(inv),
 			...(signIn ? { refused: code, decidedAt: now() } : {})
 		});
 		return denied(code);
@@ -726,6 +742,93 @@ export function createProvider({
 
 	/** Whether what was decided at `decidedAt` is still answered. @param {number} [decidedAt] ms */
 	const answered = (decidedAt = 0) => now() <= decidedAt + REPEAT_MS;
+
+	/** Whether an invitation's pairing was approved and its grant is not made. @param {any} inv */
+	const isApproved = (inv) => signIn && inv?.state === 'pending' && inv.decision === 'approved';
+
+	/** @param {StoredInvitation} inv an approved one @returns {WaitingApproval} */
+	const approvalOf = (inv) => ({
+		mode: 'invitation',
+		id: inv.invitationId,
+		peerId: inv.pendingPeer ?? '',
+		label: inv.asked?.label ?? '',
+		did: inv.asked?.did ?? '',
+		scopes: inv.approvedScopes ?? inv.asked?.scopes ?? inv.scopes,
+		replaces: inv.asked?.replaces ?? '',
+		until: (inv.decidedAt ?? 0) + REPEAT_MS
+	});
+
+	/** @param {any} p an approved in-band pairing @returns {WaitingApproval} */
+	const approvalInBand = (p) => ({
+		mode: 'in-band',
+		id: p.pairingId,
+		peerId: p.peer,
+		label: p.label,
+		did: p.asked.did,
+		scopes: p.approvedScopes ?? p.scopes,
+		replaces: p.asked.replaceGrantId,
+		until: p.expiresAt
+	});
+
+	/**
+	 * The human approved, and nothing comes of it: they are told, since they may count on a new grant,
+	 * or on the end of the one it was to replace.
+	 *
+	 * @param {WaitingApproval} approval
+	 * @param {'not-fetched' | 'replace-refused'} reason
+	 */
+	const notGranted = (approval, reason) => emit('pairing:not-granted', { ...approval, reason });
+
+	/** Nobody came for it in time. Under the invitation's lock. @param {StoredInvitation} inv */
+	async function lapseInvitation(inv) {
+		await useUp(inv);
+		notGranted(approvalOf(inv), 'not-fetched');
+	}
+
+	/** Nobody came for it in time. Under the pairing's lock. @param {any} p */
+	function lapseInBand(p) {
+		inBand.delete(p.pairingId);
+		notGranted(approvalInBand(p), 'not-fetched');
+	}
+
+	/**
+	 * End an approval when its time is over, also when nobody asks. The state is read again then: its
+	 * grant may be made, or the clock was set back.
+	 *
+	 * @param {WaitingApproval} approval
+	 */
+	function watch({ mode, id, until }) {
+		clearTimeout(lapses.get(id));
+		const look = async () => {
+			lapses.delete(id);
+			if (mode === 'in-band') {
+				const p = inBand.get(id);
+				if (p?.decision !== 'approved') return;
+				if (p.expiresAt < now()) lapseInBand(p);
+				else watch(approvalInBand(p));
+				return;
+			}
+			const inv = await invitations.get(id);
+			if (!inv || !isApproved(inv)) return;
+			if (answered(inv.decidedAt)) watch(approvalOf(inv));
+			else await lapseInvitation(inv);
+		};
+		const lock = mode === 'in-band' ? `in-band|${id}` : `invitation|${id}`;
+		const timer = /** @type {any} */ (
+			setTimeout(() => serialized(lock, look).catch(() => {}), until - now() + 1)
+		);
+		timer.unref?.();
+		lapses.set(id, timer);
+	}
+
+	/** The approvals an earlier run left: they wait on, or their time is over. */
+	async function restoreApprovals() {
+		for (const inv of await invitations.values()) {
+			if (!inv.invitationId || !ofThisExtension(inv) || !isApproved(inv)) continue;
+			if (answered(inv.decidedAt)) watch(approvalOf(inv));
+			else await lapseInvitation(inv);
+		}
+	}
 
 	/** @param {string} code @param {any} req the PairRequest */
 	const proofNotice = (code, req) => (code === 'DID_REQUIRED' && req.did ? PROOF_NOTICE : '');
@@ -850,7 +953,17 @@ export function createProvider({
 				state: 'pending',
 				pendingPeer: peer,
 				pendingSas: sas,
-				pendingRequest: requestHash ? toHex(requestHash) : ''
+				pendingRequest: requestHash ? toHex(requestHash) : '',
+				...(signIn
+					? {
+							asked: {
+								label: asked.label,
+								did: asked.did,
+								scopes: [...req.scopes],
+								replaces: old?.grantId ?? ''
+							}
+						}
+					: {})
 			});
 			emit('pairing:pending', {
 				mode: 'invitation',
@@ -888,12 +1001,17 @@ export function createProvider({
 		// Decided, and nobody asked in time: with `signIn` within 2 minutes, also past `expiresAt`,
 		// elsewhere by `expiresAt`.
 		if (signIn ? !answered(inv.decidedAt) : isLate(inv)) {
-			await useUp(inv);
+			if (isApproved(inv)) await lapseInvitation(inv);
+			else await useUp(inv);
 			return denied('INVITATION_USED');
 		}
 		if (inv.decision === 'denied') return refuseInvitation(inv, 'PAIRING_DENIED');
 		const { ok, old } = await checkNamed(asked);
-		if (!ok) return refuseInvitation(inv, 'REPLACE_REFUSED');
+		if (!ok) {
+			const refusal = await refuseInvitation(inv, 'REPLACE_REFUSED');
+			notGranted(approvalOf(inv), 'replace-refused');
+			return refusal;
+		}
 		return fetchInvitation(inv, asked, inv.approvedScopes ?? scopes, old, gone);
 	}
 
@@ -916,10 +1034,20 @@ export function createProvider({
 		return response;
 	}
 
-	/** An invitation is used: it opens nothing, and its secret goes (§11). @param {StoredInvitation} inv */
+	/**
+	 * The record of an invitation that is used: it opens nothing, its secret goes (§11), and so does
+	 * what the human was shown.
+	 *
+	 * @param {StoredInvitation} inv @returns {StoredInvitation}
+	 */
+	function usedUp({ asked: _asked, ...inv }) {
+		return { ...inv, state: 'used', secretHex: '' };
+	}
+
+	/** @param {StoredInvitation} inv */
 	async function useUp(inv) {
 		waiting.delete(inv.invitationId);
-		await invitations.set(inv.invitationId, { ...inv, state: 'used', secretHex: '' });
+		await invitations.set(inv.invitationId, usedUp(inv));
 	}
 
 	/** The secret of an invitation that has ended goes (§11). @param {StoredInvitation} inv */
@@ -965,7 +1093,9 @@ export function createProvider({
 			await refuseInvitation(inv, 'REPLACE_REFUSED');
 			throw new UcepError('REPLACE_REFUSED', NOT_THERE);
 		}
-		await invitations.set(id, { ...inv, ...decision, decidedAt: now(), secretHex: '' });
+		const approved = { ...inv, ...decision, decidedAt: now(), secretHex: '' };
+		await invitations.set(id, approved);
+		watch(approvalOf(approved));
 	}
 
 	/**
@@ -980,7 +1110,10 @@ export function createProvider({
 		if (!req.scopes.every((/** @type {string} */ s) => scopes.some((x) => x.name === s))) {
 			return denied('SCOPE_NOT_OFFERED');
 		}
-		for (const [id, p] of inBand) if (p.expiresAt < now()) inBand.delete(id);
+		for (const [id, p] of inBand) {
+			// An approval ends with its own timer, which tells the human.
+			if (p.expiresAt < now() && !(signIn && p.decision)) inBand.delete(id);
+		}
 		// One that was approved or declined is not pending any more.
 		const live = [...inBand.values()].filter((p) => !p.decision);
 		const usedUp = startedInWindow >= MAX_IN_BAND_PER_WINDOW;
@@ -1025,7 +1158,8 @@ export function createProvider({
 		const p = inBand.get(req.pairingId);
 		if (!p) return denied('PAIRING_UNKNOWN');
 		if (p.expiresAt < now()) {
-			inBand.delete(p.pairingId);
+			if (signIn && p.decision) lapseInBand(p);
+			else inBand.delete(p.pairingId);
 			return denied('PAIRING_UNKNOWN');
 		}
 		// The pairing of another peer or extension: this request changes nothing about it.
@@ -1141,6 +1275,7 @@ export function createProvider({
 			throw new UcepError('REPLACE_REFUSED', NOT_THERE);
 		}
 		Object.assign(p, decision, { expiresAt: now() + REPEAT_MS });
+		watch(approvalInBand(p));
 		windowUntil = 0; // the window closes after the first approval (§5.2)
 	}
 
@@ -1152,7 +1287,11 @@ export function createProvider({
 	const fetchInBand = (p, scopes, gone) =>
 		naming(p.asked.replaceGrantId, async () => {
 			const { ok, old } = await checkNamed(p.asked);
-			if (!ok) return refuseInBand(p, 'REPLACE_REFUSED');
+			if (!ok) {
+				const refusal = refuseInBand(p, 'REPLACE_REFUSED');
+				notGranted(approvalInBand(p), 'replace-refused');
+				return refusal;
+			}
 			// Nobody would read it: no grant is made, and none replaced. The next repeat gets it.
 			if (gone()) return pending();
 			const response = await grantWithSecret(`inb|${p.pairingId}`, p.asked, scopes, old);
@@ -1621,7 +1760,8 @@ export function createProvider({
 			for (const inv of /** @type {any[]} */ (await invitations.values())) {
 				if (!inv.invitationId || inv.state === 'used' || !ofThisExtension(inv)) continue;
 				if (Boolean(inv.signIn) === signIn) continue;
-				await invitations.set(inv.invitationId, { ...inv, state: 'used', secretHex: '' });
+				await useUp(inv);
+				if (inv.decision === 'approved') notGranted(approvalOf(inv), 'not-fetched');
 			}
 			if (signIn) {
 				for (const g of await grants.values()) {
@@ -1635,6 +1775,7 @@ export function createProvider({
 				await sweepExpired();
 			}
 			await sweepInvitations();
+			await restoreApprovals();
 			await restoreAnswers();
 			libp2p.addEventListener('connection:close', onConnectionClose);
 			await libp2p.handle(protocol, handle, { runOnLimitedConnection: true, maxInboundStreams: 8 });
@@ -1649,7 +1790,15 @@ export function createProvider({
 			signInTimes.clear();
 			keptAnswers.clear();
 			waiting.clear();
-			// Nor of an in-band pairing, which lives in memory too, or of the window it began in.
+			for (const timer of lapses.values()) clearTimeout(timer);
+			lapses.clear();
+			// Nor of an in-band pairing, which lives in memory too, or of the window it began in. An
+			// approval with an invitation is stored, and waits on after the next start.
+			for (const p of signIn ? [...inBand.values()].filter((p) => p.decision) : []) {
+				await serialized(`in-band|${p.pairingId}`, async () => {
+					if (inBand.get(p.pairingId) === p) lapseInBand(p);
+				});
+			}
 			inBand.clear();
 			windowUntil = 0;
 		},
@@ -1728,8 +1877,9 @@ export function createProvider({
 		 * an app cannot skip the comparison by mistake.
 		 *
 		 * This makes no grant yet: the consumer fetches it when it asks next, and `pairing:granted`
-		 * says so. Where sign-in is offered it has 2 minutes for that from now; nobody comes, and
-		 * nothing was granted. A pairing that names a grant is checked here once more: when that
+		 * says so. Where sign-in is offered it has 2 minutes for that from now. Until then `approvals()`
+		 * lists the pairing and `deny(id)` takes the approval back; nobody comes, and nothing was
+		 * granted, which `pairing:not-granted` says. A pairing that names a grant is checked here once more: when that
 		 * grant is no longer there to replace, this throws a `UcepError` with the code
 		 * `REPLACE_REFUSED`, and the consumer is told the same. Until the new grant is fetched the
 		 * old one serves as before.
@@ -1771,25 +1921,63 @@ export function createProvider({
 		},
 
 		/**
-		 * Decline a pending pairing. Its consumer is told so when it asks next, and where sign-in is
-		 * offered every time it asks within 2 minutes.
+		 * The pairings that were approved and have no grant yet, where sign-in is offered: for the app
+		 * to show its human, who can take the approval back with `deny(id)`. One leaves the list with
+		 * the event `pairing:granted` or `pairing:not-granted`, or when it is declined.
+		 *
+		 * @returns {Promise<WaitingApproval[]>}
+		 */
+		async approvals() {
+			if (!signIn) return [];
+			/** @type {Promise<WaitingApproval | null>[]} */
+			const found = [];
+			// Each behind its lock: one whose grant is being made right now is not listed any more.
+			for (const id of inBand.keys()) {
+				const look = async () => {
+					const p = inBand.get(id);
+					return p?.decision === 'approved' && p.expiresAt >= now() ? approvalInBand(p) : null;
+				};
+				found.push(serialized(`in-band|${id}`, look));
+			}
+			for (const { invitationId: id } of await invitations.values()) {
+				if (!id) continue;
+				const look = async () => {
+					const inv = await invitations.get(id);
+					return inv && ofThisExtension(inv) && isApproved(inv) && answered(inv.decidedAt)
+						? approvalOf(inv)
+						: null;
+				};
+				found.push(serialized(`invitation|${id}`, look));
+			}
+			const all = await Promise.all(found);
+			return all.filter((a) => a !== null).sort((a, b) => a.until - b.until);
+		},
+
+		/**
+		 * Decline a pending pairing, or take back its approval as long as its consumer did not fetch
+		 * the grant. The consumer is told so when it asks next, and where sign-in is offered every time
+		 * it asks within 2 minutes. A grant the pairing was to replace stays.
 		 *
 		 * @param {string} id pairingId or invitationId
+		 * @returns {Promise<boolean>} false when nothing waits under this id any more: its grant is made
+		 *   (`revoke(grantId)` ends that), it was declined before, or its time was over
 		 */
 		async deny(id) {
-			const p = inBand.get(id);
-			if (p) {
-				// Approved already: that is not taken back here.
-				if (signIn && p.decision) return;
-				if (signIn) refuseInBand(p, 'PAIRING_DENIED');
-				else p.decision = 'denied';
-				return;
+			if (inBand.has(id)) {
+				return serialized(`in-band|${id}`, async () => {
+					const p = inBand.get(id);
+					if (!p) return false;
+					if (signIn) refuseInBand(p, 'PAIRING_DENIED');
+					else p.decision = 'denied';
+					return true;
+				});
 			}
-			await serialized(`invitation|${id}`, async () => {
+			return serialized(`invitation|${id}`, async () => {
 				const inv = await invitations.get(id);
-				if (!inv || inv.state === 'used' || (signIn && inv.decision)) return;
+				if (!inv || inv.state === 'used') return false;
 				if (signIn) await refuseInvitation(inv, 'PAIRING_DENIED');
 				else await invitations.set(id, { ...inv, decision: 'denied' });
+				return true;
 			});
 		},
 

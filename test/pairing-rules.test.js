@@ -66,6 +66,7 @@ async function serve(t, options) {
 	const store = options.store ?? { grants: memoryStore(), invitations: memoryStore() };
 	const clock = options.clock ?? { ahead: 0 };
 	/** @type {any[]} */ const pending = [];
+	/** What came of the approvals. @type {any[]} */ const came = [];
 	const provider = createProvider({
 		libp2p: providerNode,
 		manifest: MANIFEST,
@@ -78,6 +79,10 @@ async function serve(t, options) {
 	provider.events.addEventListener('pairing:pending', (/** @type {any} */ e) =>
 		pending.push(e.detail)
 	);
+	provider.events.addEventListener('pairing:not-granted', (/** @type {any} */ e) =>
+		came.push(e.detail)
+	);
+	provider.events.addEventListener('pairing:granted', () => came.push('granted'));
 	await provider.start();
 	t.after(() => provider.stop());
 
@@ -98,7 +103,7 @@ async function serve(t, options) {
 		const record = async () => /** @type {any} */ (await store.invitations.get(invitationId));
 		return { uri, invitationId, request, record, pair: await request(more) };
 	}
-	return { provider, store, clock, pending, inBand, invited };
+	return { provider, store, clock, pending, came, inBand, invited };
 }
 
 /** @param {any} answer @param {string} code */
@@ -580,6 +585,186 @@ describe('at a provider that offers sign-in: a grant is made when it is fetched'
 		});
 	}
 
+	/** Let the timers of two minutes come early. What they do then is up to the clock. @param {any} t */
+	function hurry(t) {
+		const real = globalThis.setTimeout;
+		t.mock.method(
+			globalThis,
+			'setTimeout',
+			(/** @type {any} */ fn, /** @type {any} */ ms, /** @type {any[]} */ ...args) =>
+				real(fn, ms > 115_000 && ms < 121_000 ? 20 : ms, ...args)
+		);
+	}
+
+	for (const [mode, inBand] of MODES) {
+		test(`${mode}: an approval that waits is listed, and gone with its grant`, async (t) => {
+			const s = await serve(t, { signIn: true });
+			const old = await first(s);
+			s.came.length = 0;
+			assert.deepEqual(await s.provider.approvals(), []);
+			const { pair, id } = await approved(s, inBand, old);
+			const [waits, ...more] = await s.provider.approvals();
+			const { sas: _sas, ...asked } = s.pending.at(-1);
+			assert.deepEqual(more, []);
+			assert.ok(Math.abs(waits.until - Date.now() - 120_000) < 5000);
+			assert.deepEqual(waits, { ...asked, until: waits.until });
+			assert.equal(waits.id, id);
+			assert.equal(waits.replaces, old.grantId);
+			assert.ok(!('secretHex' in waits));
+			/** @type {any} */ let atTheEvent;
+			s.provider.events.addEventListener('pairing:granted', () => {
+				atTheEvent = s.provider.approvals();
+			});
+			assert.equal((await ask(pair)).status, 'GRANTED');
+			assert.deepEqual(await atTheEvent, [], 'also when the app looks at the event');
+			assert.deepEqual(await s.provider.approvals(), []);
+			assert.deepEqual(s.came, ['granted']);
+		});
+
+		test(`${mode}: the human takes an approval back`, async (t) => {
+			const s = await serve(t, { signIn: true });
+			const old = await first(s);
+			s.came.length = 0;
+			const { pair, id, sas } = await approved(s, inBand, old);
+			s.clock.ahead = 100_000;
+			assert.equal(await s.provider.deny(id), true);
+			assert.deepEqual(await s.provider.approvals(), []);
+			assert.equal(await s.provider.deny(id), false);
+			await assert.rejects(s.provider.approve(id, { code: s.pending.at(-1).sas ?? sas }));
+			// Told for two minutes from then on, and nothing of the old grant has changed.
+			for (const ahead of [100_000, 215_000]) {
+				s.clock.ahead = ahead;
+				refused(await ask(pair), 'PAIRING_DENIED');
+			}
+			s.clock.ahead = 222_000;
+			refused(await ask(pair), over(inBand));
+			assert.deepEqual(await ids(s), [old.grantId]);
+			assert.deepEqual(s.came, [], 'who took it back need not be told');
+		});
+
+		test(`${mode}: too late to take it back once the grant is made`, async (t) => {
+			// A store that takes its time, so that the human can come while the grant is being made.
+			const store = { grants: memoryStore(), invitations: memoryStore() };
+			let slow = false;
+			let writes = 0;
+			const set = store.grants.set.bind(store.grants);
+			store.grants.set = async (/** @type {string} */ k, /** @type {any} */ v) => {
+				if (slow) {
+					writes++;
+					await new Promise((r) => setTimeout(r, 100));
+				}
+				return set(k, v);
+			};
+			const s = await serve(t, { signIn: true, store });
+			const { pair, id } = await approved(s, inBand);
+			slow = true;
+			const asking = ask(pair);
+			await until(() => writes > 0);
+			assert.equal(await s.provider.deny(id), false);
+			slow = false;
+			const answer = await asking;
+			assert.equal(answer.status, 'GRANTED');
+			assert.deepEqual(await ask(pair), answer);
+			assert.deepEqual(await ids(s), [answer.grantId]);
+
+			const next = await approved(s, inBand);
+			const granted = await ask(next.pair);
+			assert.equal(await s.provider.deny(next.id), false);
+			assert.deepEqual(await ask(next.pair), granted);
+			assert.ok((await ids(s)).includes(granted.grantId));
+		});
+
+		test(`${mode}: the human is told when nobody came, also when nobody asks`, async (t) => {
+			hurry(t);
+			const s = await serve(t, { signIn: true });
+			const old = await first(s);
+			s.came.length = 0;
+			const { id } = await approved(s, inBand, old);
+			await new Promise((r) => setTimeout(r, 200));
+			assert.equal((await s.provider.approvals()).length, 1, 'not before its time');
+			assert.deepEqual(s.came, []);
+			s.clock.ahead = 121_000;
+			await until(() => s.came.length > 0);
+			const [told] = s.came;
+			assert.equal(told.reason, 'not-fetched');
+			assert.equal(told.id, id);
+			assert.equal(told.replaces, old.grantId);
+			assert.equal(told.label, s.pending.at(-1).label);
+			assert.deepEqual(await s.provider.approvals(), []);
+			await new Promise((r) => setTimeout(r, 200));
+			assert.equal(s.came.length, 1, 'once');
+			assert.deepEqual(await ids(s), [old.grantId]);
+		});
+
+		test(`${mode}: … once also when its consumer comes too late`, async (t) => {
+			const s = await serve(t, { signIn: true });
+			const { pair, id } = await approved(s, inBand);
+			s.clock.ahead = 121_000;
+			// Another pairing that begins does not end it unseen.
+			s.provider.openPairingWindow();
+			await s.inBand({ from: otherNode });
+			assert.deepEqual(await s.provider.approvals(), []);
+			for (let i = 0; i < 2; i++) refused(await ask(pair), over(inBand));
+			assert.deepEqual(
+				s.came.map(({ id, reason }) => [id, reason]),
+				[[id, 'not-fetched']]
+			);
+		});
+
+		test(`${mode}: … and when the grant it was to replace is gone`, async (t) => {
+			const s = await serve(t, { signIn: true });
+			const old = await first(s);
+			s.came.length = 0;
+			const { pair, id } = await approved(s, inBand, old);
+			await s.provider.revoke(old.grantId);
+			for (let i = 0; i < 2; i++) refused(await ask(pair), 'REPLACE_REFUSED');
+			assert.deepEqual(
+				s.came.map(({ id, reason, replaces }) => [id, reason, replaces]),
+				[[id, 'replace-refused', old.grantId]]
+			);
+			assert.deepEqual(await s.provider.approvals(), []);
+		});
+	}
+
+	test('an approval and a restart: with an invitation it waits on, in-band it ends', async (t) => {
+		const store = { grants: memoryStore(), invitations: memoryStore() };
+		const clock = { ahead: 0 };
+		const one = await serve(t, { signIn: true, store, clock });
+		const waits = await approved(one, false);
+		const inMemory = await approved(one, true);
+		const listed = await one.provider.approvals();
+		assert.deepEqual(
+			listed.map((/** @type {any} */ a) => a.id),
+			[waits.id, inMemory.id]
+		);
+		await one.provider.stop();
+		assert.deepEqual(
+			one.came.map(({ id, reason }) => [id, reason]),
+			[[inMemory.id, 'not-fetched']]
+		);
+
+		clock.ahead = 60_000;
+		const two = await serve(t, { signIn: true, store, clock });
+		assert.deepEqual(await two.provider.approvals(), [listed[0]]);
+		// Its consumer is not needed for that: this run never saw the request.
+		assert.equal(await two.provider.deny(waits.id), true);
+		refused(await ask(waits.pair), 'PAIRING_DENIED');
+		const next = await approved(two, false);
+		await two.provider.stop();
+
+		clock.ahead = 181_000;
+		const three = await serve(t, { signIn: true, store, clock });
+		assert.deepEqual(
+			three.came.map(({ id, reason }) => [id, reason]),
+			[[next.id, 'not-fetched']],
+			'told at the start when it ended meanwhile'
+		);
+		assert.deepEqual(await three.provider.approvals(), []);
+		// What the human was shown does not stay in the store.
+		const left = JSON.stringify(await store.invitations.values());
+		assert.ok(!left.includes('"asked"'));
+	});
+
 	test('in-band: the window closes at the approval, and what waits goes on', async (t) => {
 		const s = await serve(t, { signIn: true });
 		s.provider.openPairingWindow();
@@ -838,6 +1023,11 @@ describe('a provider that begins or stops to offer sign-in', () => {
 				assert.equal((await record()).state, 'used');
 				assert.equal((await record()).secretHex, '');
 			}
+			assert.deepEqual(await now.provider.approvals(), []);
+			assert.deepEqual(
+				now.came.map(({ id, reason }) => [id, reason]),
+				[[approved.invitationId, 'not-fetched']]
+			);
 			refused(await ask(inBand.reveal), 'PAIRING_UNKNOWN');
 			await assert.rejects(now.provider.approve(inBand.first.pairingId, { code: inBand.sas }));
 			assert.deepEqual(await now.provider.grants(), []);
