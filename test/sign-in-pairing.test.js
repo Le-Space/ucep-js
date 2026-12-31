@@ -278,7 +278,13 @@ describe('pairing with a provider that offers sign-in', () => {
 			assert.ok(over instanceof Error, name);
 
 			clock.ahead = 0;
+			// The provider's node tells the consumer a second or more later that it went, and that it is
+			// back. Only then is it one that serves the extension again.
+			const seen = (/** @type {string} */ status) =>
+				until(async () => (await consumer.catalogue()).every((e) => e.status === status), 15_000);
+			await seen('withdrawn');
 			await provider.start();
+			await seen('online');
 			const user = new AbortController();
 			/** @type {any} */ let shown;
 			provider.events.addEventListener('pairing:pending', (/** @type {any} */ e) => {
