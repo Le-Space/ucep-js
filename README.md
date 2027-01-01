@@ -2,7 +2,7 @@
 
 Reference implementation of the **Universal Connectivity Extension Protocol (UCEP)**, wire revision 3: one libp2p peer offers an _extension_ – named commands – and others discover it, call it, and pair with it for the commands that need permission.
 
-Spec: [Le-Space/ucep-spec](https://github.com/Le-Space/ucep-spec) (Working Draft). This library follows it and passes its test vectors. Revision 3, signing in to a grant, is a draft there.
+Spec: [Le-Space/ucep-spec](https://github.com/Le-Space/ucep-spec) (Working Draft). This library follows it and passes its test vectors.
 
 - **Provider**: serves an extension on `/uc/extension/{id}/{version}`, answers the manifest, runs commands, checks grants and scopes, keeps idempotent results, refuses answers too large for a relayed connection.
 - **Consumer**: finds extensions through identify (never through pubsub), keeps a catalogue with online / withdrawn / offline status, adds providers by PeerId, multiaddr or provider link, calls commands.

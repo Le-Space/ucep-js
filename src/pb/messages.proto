@@ -160,11 +160,13 @@ enum ErrorCode {
   SCOPE_NOT_OFFERED = 24;
   DID_SIGNATURE_INVALID = 25;
   PAIRING_DENIED = 26;
-  PAIRING_DISABLED = 27;                  // in-band outside a pairing window, or mode not offered; also: the provider
-                                          // offers sign-in and the PairRequest does not set signIn
+  PAIRING_DISABLED = 27;                  // in-band step 1 outside a window, or mode not offered; also: the provider
+                                          // offers sign-in and the PairRequest does not set signIn (other than
+                                          // in in-band step 2)
   PAIRING_UNKNOWN = 28;                   // in-band: no such pending pairing for this peer
   COMMITMENT_MISMATCH = 29;               // in-band: step 2 does not match step 1; also: a later request
-                                          // that is no repeat of the step-2 request
+                                          // that is no repeat of the step-2 request, and in step 1 a
+                                          // commitment that is not 32 bytes long
   DID_REQUIRED = 30;                      // pairing: the extension requires a bound DID (ucep-auth.md §9),
                                           // or the provider offers sign-in; there also for a WEBAUTHN didProof
                                           // without the UV flag, and for a RAW one where the extension allows
@@ -199,7 +201,8 @@ message PairRequest {
 
   // since revision 3
   bool signIn = 12;                       // the consumer can sign in; a provider that offers sign-in refuses a
-                                          // request without it with PAIRING_DISABLED
+                                          // request without it with PAIRING_DISABLED (in-band step 2: with
+                                          // COMMITMENT_MISMATCH)
   string replaceGrantId = 13;             // optional: the grant this pairing replaces (ucep-auth.md §5.3);
                                           // sent where didProof is sent
   bytes replaceProof = 14;                // required iff replaceGrantId is set:
