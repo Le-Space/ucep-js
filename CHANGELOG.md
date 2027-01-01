@@ -2,9 +2,9 @@
 
 Earlier versions: see the release pull requests (`release: 0.2.0-draft.N`) and their commits.
 
-## Unreleased
+## 0.3.0-draft.1 (2027-01-01)
 
-Meant for `0.3.0-draft.1`. Wire revision 3 of the specification, a draft there: signing in to a grant.
+Wire revision 3 of the specification: signing in to a grant.
 
 - **Signing in** (ucep-auth.md §6). A grant is opened by the DID it bound and a secret of its own, together, with a sign-in on every connection. No PeerId has to stay the same.
   - Provider: `createProvider({ signIn: true })`, off by default. Commands with a scope run on signed-in connections only, under the grant of the sign-in. Idempotency, unpairing and pairing again go by the grant. New: `sessions()`, `lastSignInAt`, `sessionsPerGrant`, `allowRawStatement`, the events `session:opened`, `session:closed` and `grant:replaced`, and `replaces` in `pairing:pending`. With it, `approve()` refuses after the invitation's end. The answer of a pairing that is over, a refusal too, is repeated to its request for two minutes, a `GRANTED` also after a restart.
