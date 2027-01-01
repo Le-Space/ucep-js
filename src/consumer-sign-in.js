@@ -28,8 +28,21 @@ const ADDRESS_KEPT_MS = 30 * 24 * 3600 * 1000;
 const PROVED_NOTE_MS = 24 * 3600 * 1000;
 /** Multiaddrs kept per address. */
 const MAX_ADDRS = 6;
-/** Longer than this no call waits for a provider's limit; it is told instead. */
-const MAX_WAIT_MS = 5_000;
+/**
+ * The most a sign-in waits for the `retryAfterMs` it was given (§6.3). Both limits of a provider
+ * count within one minute; a larger value counts as this one, since a peer that proved nothing must
+ * not decide how long a consumer waits.
+ */
+const MAX_WAIT_MS = 60_000;
+
+/**
+ * A signal that ends with either.
+ *
+ * @param {AbortSignal | undefined} signal the caller's
+ * @param {AbortSignal} limit
+ */
+export const both = (signal, limit) =>
+	signal ? (AbortSignal.any?.([signal, limit]) ?? signal) : limit;
 
 /**
  * @typedef {object} GrantAddress where a grant was proved (§6.5)
@@ -183,12 +196,26 @@ export function createSignIn({
 		return run;
 	}
 
-	/** @param {number} attempt from 0 @param {AbortSignal | undefined} signal @param {number} [least] */
+	/** @param {number} attempt @param {number} least ms */
+	const pauseLength = (attempt, least) => Math.max(pauseMs * 2 ** attempt, least);
+
+	/**
+	 * The pause before a sign-in is started again: each next one is twice as long, and never shorter
+	 * than the `retryAfterMs` the provider gave. It ends with the signal.
+	 *
+	 * @param {number} attempt from 0 @param {AbortSignal | undefined} signal @param {number} [least] ms
+	 */
 	async function pause(attempt, signal, least = 0) {
 		signal?.throwIfAborted();
-		await new Promise((resolve) => setTimeout(resolve, Math.max(pauseMs * 2 ** attempt, least)));
-		signal?.throwIfAborted();
+		/** @type {any} */ let timer;
+		const over = new Promise((resolve) => {
+			timer = setTimeout(resolve, pauseLength(attempt, least));
+		});
+		await until(over, signal).finally(() => clearTimeout(timer));
 	}
+
+	/** The `retryAfterMs` of an answer as far as it counts, in ms. @param {any} answer */
+	const waitFor = (answer) => Math.min(Number(answer?.retryAfterMs ?? 0n), MAX_WAIT_MS);
 
 	/**
 	 * The grants with a secret that are for an extension at an address, the newest first. Read from
@@ -377,8 +404,9 @@ export function createSignIn({
 	 * @param {string} protocol
 	 * @param {ConnectionState} state
 	 * @param {AbortSignal | undefined} signal
-	 * @returns {Promise<'proved' | 'refused' | 'nothing'>} `refused`: it does not hold the grant;
-	 *   `nothing`: no answer, or one that proves nothing, which is worth another try
+	 * @returns {Promise<{ outcome: 'proved' | 'refused' | 'nothing', retryAfterMs?: number }>}
+	 *   `refused`: it does not hold the grant; `nothing`: no answer, or one that proves nothing,
+	 *   which is worth another try, after `retryAfterMs`
 	 */
 	async function ask(grant, connection, protocol, state, signal) {
 		const secret = fromHex(grant.secretHex);
@@ -392,6 +420,9 @@ export function createSignIn({
 			nonceC
 		};
 		state.pending = null;
+		const proof = await signInProofA(secret, signInAsk(lines));
+		// When its time is over the stream is reset, and no later answer to this request is taken.
+		const limit = AbortSignal.timeout(TIMEOUTS.firstAnswer);
 		const res = await send(
 			connection,
 			protocol,
@@ -400,18 +431,20 @@ export function createSignIn({
 					extensionId: grant.extensionId,
 					grantId: grant.grantId,
 					nonce: nonceC,
-					proof: await signInProofA(secret, signInAsk(lines)),
+					proof,
 					timestamp: BigInt(now())
 				}
 			},
-			{ signal }
+			{ signal: both(signal, limit) }
 		);
 		const a = res.signIn;
-		if (a?.status === 'DENIED' && a.errorCode === 'SIGN_IN_FAILED') return 'refused';
-		if (a?.status !== 'PENDING') return 'nothing';
-		if (!isId(a.signInId) || !is32(a.nonce) || !is32(a.proof)) return 'refused';
+		if (a?.status === 'DENIED' && a.errorCode === 'SIGN_IN_FAILED') return { outcome: 'refused' };
+		if (a?.status !== 'PENDING') return { outcome: 'nothing', retryAfterMs: waitFor(a) };
+		if (!isId(a.signInId) || !is32(a.nonce) || !is32(a.proof)) return { outcome: 'refused' };
 		const transcript = signInTranscript({ ...lines, signInId: a.signInId, nonceP: a.nonce });
-		if (!constantTimeEqual(await signInProofP(secret, transcript), a.proof)) return 'refused';
+		if (!constantTimeEqual(await signInProofP(secret, transcript), a.proof)) {
+			return { outcome: 'refused' };
+		}
 		state.proved.add(grant.grantId);
 		state.pending = {
 			grantId: grant.grantId,
@@ -419,7 +452,66 @@ export function createSignIn({
 			transcript,
 			at: Date.now()
 		};
-		return 'proved';
+		return { outcome: 'proved' };
+	}
+
+	/**
+	 * The tries at one address of a grant: whether its provider proves itself there. As long as
+	 * nothing was proved, each next one comes after a pause. The pauses add up to `MAX_WAIT_MS` at
+	 * most, and one that would go beyond that is not begun (§6.3).
+	 *
+	 * @param {StoredSignInGrant} grant
+	 * @param {{ peerId: string, addrs: string[] }} address
+	 * @param {{ version?: string, signal?: AbortSignal, quick?: boolean, waited?: Map<string, number> }} options
+	 *   `quick`: there are other addresses to try, so this one gets less time; `waited`: how long this
+	 *   call has waited, by `<grantId>|<peerId>`
+	 * @returns {() => Promise<At | null>} the next try. Null: nothing was proved, and it is worth
+	 *   another one. Throws when the tries here are over.
+	 */
+	function triesAt(
+		grant,
+		{ peerId, addrs },
+		{ version, signal, quick = false, waited = new Map() }
+	) {
+		const here = `${grant.grantId}|${peerId}`;
+		const spent = () => waited.get(here) ?? 0;
+		/** @type {string | undefined} */ let protocol;
+		let tries = 0;
+		let least = 0;
+		return async () => {
+			protocol ??= await protocolAt(peerId, addrs, grant.extensionId, version);
+			if (tries) {
+				waited.set(here, spent() + pauseLength(tries - 1, least));
+				await pause(tries - 1, signal, least);
+			}
+			tries++;
+			const limit = AbortSignal.timeout(quick ? TIMEOUTS.online : TIMEOUTS.answer);
+			const connection = await connect(peerId, addrs, both(signal, limit));
+			// The dial may be by an address only: the key at the other end counts.
+			if (connection.remotePeer.toString() !== peerId) throw notProved(grant, peerId);
+			const state = stateOf(connection, grant.extensionId);
+			const at = { grant, peerId, protocol, connection, state };
+			if (state.proved.has(grant.grantId)) return at;
+			/** @type {unknown} */ let cause;
+			least = 0;
+			try {
+				const { outcome, retryAfterMs = 0 } = await inTurn(state, async () =>
+					state.proved.has(grant.grantId)
+						? { outcome: /** @type {const} */ ('proved'), retryAfterMs: 0 }
+						: ask(grant, connection, at.protocol, state, signal)
+				);
+				if (outcome === 'proved') return at;
+				if (outcome === 'refused') tries = TRIES;
+				least = retryAfterMs;
+			} catch (error) {
+				signal?.throwIfAborted();
+				cause = error;
+			}
+			if (tries >= TRIES || spent() + pauseLength(tries - 1, least) > MAX_WAIT_MS) {
+				throw notProved(grant, peerId, cause);
+			}
+			return null;
+		};
 	}
 
 	/**
@@ -427,58 +519,35 @@ export function createSignIn({
 	 *
 	 * @param {StoredSignInGrant} grant
 	 * @param {{ peerId: string, addrs: string[] }} address
-	 * @param {{ version?: string, signal?: AbortSignal, quick?: boolean }} options `quick`: there
-	 *   are other addresses to try, so this one gets less time
+	 * @param {{ version?: string, signal?: AbortSignal }} options
 	 * @returns {Promise<At>}
 	 */
-	async function reachAt(grant, { peerId, addrs }, { version, signal, quick = false }) {
-		const protocol = await protocolAt(peerId, addrs, grant.extensionId, version);
-		/** @type {unknown} */
-		let last;
-		for (let attempt = 0; attempt < TRIES; attempt++) {
-			if (attempt) await pause(attempt - 1, signal);
-			const limit = AbortSignal.timeout(quick ? TIMEOUTS.online : TIMEOUTS.answer);
-			const connection = await connect(
-				peerId,
-				addrs,
-				signal ? (AbortSignal.any?.([signal, limit]) ?? signal) : limit
-			);
-			// The dial may be by an address only: the key at the other end counts.
-			if (connection.remotePeer.toString() !== peerId) throw notProved(grant, peerId);
-			const state = stateOf(connection, grant.extensionId);
-			const at = { grant, peerId, protocol, connection, state };
-			if (state.proved.has(grant.grantId)) return at;
-			let outcome;
-			try {
-				outcome = await inTurn(state, async () =>
-					state.proved.has(grant.grantId)
-						? 'proved'
-						: ask(grant, connection, protocol, state, signal)
-				);
-			} catch (error) {
-				signal?.throwIfAborted();
-				last = error;
-				continue;
-			}
-			if (outcome === 'proved') return at;
-			if (outcome === 'refused') break;
-			last = undefined;
+	async function reachAt(grant, address, options) {
+		const next = triesAt(grant, address, options);
+		for (;;) {
+			const at = await next();
+			if (at) return at;
 		}
-		throw notProved(grant, peerId, last);
 	}
 
 	/**
 	 * A connection to the provider of a grant this consumer holds for an address, on which the
-	 * provider proved itself. All addresses of the grant are tried, the asked one first, and then
-	 * an older grant for the same address, if there is one.
+	 * provider proved itself. All addresses of the grant are tried, the asked one first, before the
+	 * consumer waits at one: a peer that proved nothing must not hold up what another address can
+	 * serve. Then an older grant for the same address, if there is one.
 	 *
 	 * @param {string} peerId
 	 * @param {string} extensionId
-	 * @param {{ grantId?: string, version?: string, signal?: AbortSignal, refusals?: Map<string, unknown> }} options
-	 *   `refusals`: what this call was already refused, by `<grantId>|<peerId>`; not asked again
+	 * @param {{ grantId?: string, version?: string, signal?: AbortSignal, refusals?: Map<string, unknown>, waited?: Map<string, number> }} options
+	 *   by `<grantId>|<peerId>`, `refusals`: what this call was already refused, not asked again;
+	 *   `waited`: how long it has waited there
 	 * @returns {Promise<At>}
 	 */
-	async function reach(peerId, extensionId, { grantId, version, signal, refusals = new Map() }) {
+	async function reach(
+		peerId,
+		extensionId,
+		{ grantId, version, signal, refusals = new Map(), waited = new Map() }
+	) {
 		const tried = new Set();
 		/** @type {unknown} */ let refused;
 		/** @type {unknown} */ let unreachable;
@@ -494,12 +563,18 @@ export function createSignIn({
 				...grant.addresses.filter((a) => a.peerId === peerId),
 				...grant.addresses.filter((a) => a.peerId !== peerId)
 			];
-			for (const address of order) {
-				const refusal = refusals.get(`${grant.grantId}|${address.peerId}`);
+			const quick = order.length > 1;
+			const visits = order.map((address) => ({
+				address,
+				next: triesAt(grant, address, { version, signal, quick, waited })
+			}));
+			/** @param {typeof visits[number]} visit @returns {Promise<At | null | undefined>} undefined: over */
+			const go = async ({ address, next }) => {
 				try {
+					const refusal = refusals.get(`${grant.grantId}|${address.peerId}`);
 					if (refusal) throw refusal;
-					const at = await reachAt(grant, address, { version, signal, quick: order.length > 1 });
-					await noteProved(grant.grantId, at.connection);
+					const at = await next();
+					if (at) await noteProved(grant.grantId, at.connection);
 					return at;
 				} catch (error) {
 					signal?.throwIfAborted();
@@ -507,6 +582,17 @@ export function createSignIn({
 					else unreachable ??= error;
 					await noteFailed(grant.grantId, address.peerId);
 				}
+			};
+			const waiting = [];
+			for (const visit of visits) {
+				const at = await go(visit);
+				if (at) return at;
+				if (at === null) waiting.push(visit);
+			}
+			for (const visit of waiting) {
+				/** @type {Awaited<ReturnType<typeof go>>} */ let at = null;
+				while (at === null) at = await go(visit);
+				if (at) return at;
 			}
 		}
 		throw (
@@ -569,7 +655,7 @@ export function createSignIn({
 			for (let attempt = 0; !live(); attempt++) {
 				const failed = await tryOnce(at, signal);
 				if (!failed) return;
-				const { answer, cause } = failed;
+				const { answer, cause, retryAfterMs = waitFor(answer) } = failed;
 				const code = errorCodeOf(answer?.errorCode, 'SIGN_IN_FAILED');
 				if (code === 'GRANT_EXPIRED') throw expired(grant, peerId);
 				if (code === 'STATEMENT_REFUSED') {
@@ -587,8 +673,7 @@ export function createSignIn({
 				// It had proved the grant, so this is no refusal: start again, a few times, on
 				// the connection there is then.
 				if (connection.status !== 'open') throw new NotSent(cause ?? new Error('it closed'));
-				const retryAfterMs = Number(answer?.retryAfterMs ?? 0n);
-				if (attempt + 1 >= TRIES || retryAfterMs > MAX_WAIT_MS) {
+				if (attempt + 1 >= TRIES) {
 					throw new UcepError(code, 'the sign-in did not succeed', {
 						signIn: { ...known, ...(retryAfterMs ? { retryAfterMs } : {}) },
 						...(cause === undefined ? {} : { cause })
@@ -604,8 +689,8 @@ export function createSignIn({
 	 *
 	 * @param {At} at
 	 * @param {AbortSignal | undefined} signal
-	 * @returns {Promise<{ answer?: any, cause?: unknown } | null>} null: the connection holds a
-	 *   session. Throws when the peer does not hold the grant any more, and what the app's
+	 * @returns {Promise<{ answer?: any, cause?: unknown, retryAfterMs?: number } | null>} null: the
+	 *   connection holds a session. Throws when the peer does not hold the grant any more, and what the app's
 	 *   callback threw.
 	 */
 	async function tryOnce({ grant, connection, protocol, state, peerId }, signal) {
@@ -613,15 +698,15 @@ export function createSignIn({
 			state.pending?.grantId === grant.grantId && Date.now() - state.pending.at < PENDING_FRESH_MS;
 		/** A new first request, on a connection whose peer had proved the grant before. */
 		const again = async () => {
-			let outcome;
+			let asked;
 			try {
-				outcome = await ask(grant, connection, protocol, state, signal);
+				asked = await ask(grant, connection, protocol, state, signal);
 			} catch (cause) {
 				signal?.throwIfAborted();
 				return { cause };
 			}
-			if (outcome === 'proved') return null;
-			if (outcome === 'nothing') return {};
+			if (asked.outcome === 'proved') return null;
+			if (asked.outcome === 'nothing') return { retryAfterMs: asked.retryAfterMs };
 			// It held the grant a moment ago and does not now: revoked, or replaced.
 			state.proved.delete(grant.grantId);
 			if (state.session?.grantId === grant.grantId) state.session = null;
@@ -692,6 +777,7 @@ export function createSignIn({
 		return libp2p.getConnections().flatMap((c) =>
 			[...(states.get(c)?.values() ?? [])]
 				.filter((s) => s.session && s.session.endsAt > at && c.status === 'open')
+				.filter((s) => !dropped.has(s.session?.grantId))
 				.map((s) => ({
 					.../** @type {NonNullable<ConnectionState['session']>} */ (s.session),
 					peerId: c.remotePeer.toString(),
@@ -715,9 +801,18 @@ export function createSignIn({
 		expired,
 		pause,
 		sessions,
-		/** @param {import('@libp2p/interface').Connection} connection @param {string} extensionId */
-		proved: (connection, extensionId) =>
-			Boolean(states.get(connection)?.get(extensionId)?.proved.size),
+		/**
+		 * Whether the peer of a connection proved a grant that this consumer still holds: what it
+		 * proved under the secret of one that was replaced or dropped does not count (§5.3).
+		 *
+		 * @param {import('@libp2p/interface').Connection} connection @param {string} extensionId
+		 */
+		async proved(connection, extensionId) {
+			for (const grantId of states.get(connection)?.get(extensionId)?.proved ?? []) {
+				if (await held(grantId)) return true;
+			}
+			return false;
+		},
 		TRIES
 	};
 }

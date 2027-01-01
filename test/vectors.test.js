@@ -7,10 +7,11 @@ import { readFileSync } from 'node:fs';
 import { peerIdFromString } from '@libp2p/peer-id';
 
 import { fromHex, sha256, toHex, utf8 } from '../src/crypto.js';
-import { checkStatement, parseDidKey, verifyDidProof } from '../src/did.js';
+import { checkStatement, parseDidKey, refusesDid, verifyDidProof } from '../src/did.js';
 import { encodeInvitation, parseInvitation, parseProviderInput, wrapInLink } from '../src/links.js';
 import { opensSession, provePending, provesAsk, provesReplaced, replaces } from '../src/sign-in.js';
 import {
+	inBandCommitment,
 	inBandTranscript,
 	invitationTranscript,
 	pairingProof,
@@ -117,7 +118,10 @@ describe('in-band vectors', () => {
 	for (const v of V.inBandVectors) {
 		test(v.name, async () => {
 			const revealed = fromHex(v.revealedNonceHex);
-			const matches = toHex(await sha256(revealed)) === v.commitmentHex;
+			// The commitment at a provider that does not offer sign-in, whatever DID follows.
+			const commitment = await inBandCommitment({ nonceC: revealed, did: v.did, signIn: false });
+			assert.deepEqual(commitment, await sha256(revealed));
+			const matches = toHex(commitment) === v.commitmentHex;
 			assert.equal(matches, v.expected !== 'COMMITMENT_MISMATCH');
 			if (!matches) return;
 			const hash = await transcriptHash(
@@ -197,6 +201,8 @@ describe('sign-in vectors: keys and the grant', () => {
 		assert.equal(S.statements.length, 33);
 		assert.equal(S.signIns.length, 17);
 		assert.equal(S.replacements.length, 12);
+		assert.equal(S.didProofs.length, 14);
+		assert.equal(S.commitments.length, 6);
 		for (const name of ['provider', 'consumer', 'consumerDid']) {
 			assert.deepEqual(S.keys[name], V.keys[name], `${name} is the key of pairing-v1.json`);
 		}
@@ -253,7 +259,7 @@ describe('sign-in vectors: statements', () => {
 		});
 	}
 
-	test('the DID proof of a pairing is checked less strictly, and is no statement', async () => {
+	test('verifyDidProof asks for the UP flag only, and its proof is no statement', async () => {
 		// What a UP-only check says of each WEBAUTHN proof in the file: it takes the assertion
 		// without the UV flag, which a statement must not.
 		const upOnly = S.statements.find((s) => s.name === 'passkey-user-present-only');
@@ -476,5 +482,74 @@ describe('sign-in vectors: replacements', () => {
 		const words = ['ask\n', 'provider\n', 'consumer\n', 'replace\n', 'replaced\n'];
 		for (const a of words)
 			for (const b of words) if (a !== b) assert.ok(!a.startsWith(b) && !b.startsWith(a));
+	});
+});
+
+describe('sign-in vectors: the DID proof of a pairing', () => {
+	for (const v of S.didProofs) {
+		test(`${v.name}: ${v.expected}`, async () => {
+			const hash = await transcriptHash(utf8(v.transcript));
+			assert.equal(toHex(hash), v.transcriptHashHex);
+			const refused = await refusesDid({
+				did: v.did ?? undefined,
+				proof: v.didProof ? proofOf(v.didProof) : undefined,
+				transcriptHash: hash,
+				signIn: v.providerOffersSignIn,
+				allowRaw: v.rawStatementAllowed
+			});
+			assert.equal(refused ?? 'PASSES', v.expected);
+		});
+	}
+
+	test('an authenticatorData too short to hold flags is a proof that does not verify', async () => {
+		const v = S.didProofs.find((x) => x.name === 'user-verified');
+		const proof = proofOf(v.didProof);
+		for (const authenticatorData of [proof.authenticatorData?.slice(0, 36), undefined]) {
+			const refused = await refusesDid({
+				did: v.did,
+				proof: { ...proof, authenticatorData },
+				transcriptHash: fromHex(v.transcriptHashHex),
+				signIn: true
+			});
+			assert.equal(refused, 'DID_SIGNATURE_INVALID');
+		}
+	});
+
+	test('a DID an extension requires is required without sign-in too, a DID nobody requires is not', async () => {
+		const base = { did: undefined, proof: undefined, transcriptHash: new Uint8Array(32) };
+		assert.equal(await refusesDid({ ...base, signIn: false }), null);
+		assert.equal(await refusesDid({ ...base, signIn: false, required: true }), 'DID_REQUIRED');
+	});
+});
+
+describe('sign-in vectors: the commitment of an in-band pairing', () => {
+	for (const v of S.commitments) {
+		test(`${v.name}: ${v.expected}`, async () => {
+			const nonceC = fromHex(v.revealedNonceHex);
+			const did = v.revealedDid ?? undefined;
+			const computed = await inBandCommitment({ nonceC, did, signIn: true });
+			// Check 2 of step 2: a nonce of 32 bytes and the commitment, before the DID is looked at.
+			const matches = nonceC.length === 32 && toHex(computed) === v.commitmentHex;
+			assert.equal(matches, v.expected !== 'COMMITMENT_MISMATCH');
+			if (v.name === 'nonce-too-long') {
+				assert.equal(toHex(computed), v.commitmentHex, 'only the length tells it apart');
+			}
+			if (matches && v.expected !== 'PASSES') {
+				const refused = await refusesDid({
+					did,
+					proof: undefined,
+					transcriptHash: new Uint8Array(32),
+					signIn: true
+				});
+				assert.equal(refused, v.expected);
+			}
+		});
+	}
+
+	test('as the consumer: the commitment of did-committed', async () => {
+		const v = S.commitments.find((x) => x.name === 'did-committed');
+		const nonceC = fromHex(v.nonceCHex);
+		const computed = await inBandCommitment({ nonceC, did: v.revealedDid, signIn: true });
+		assert.equal(toHex(computed), v.commitmentHex);
 	});
 });

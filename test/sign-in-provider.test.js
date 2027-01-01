@@ -321,15 +321,80 @@ describe('a provider that offers sign-in: sessions', () => {
 		assert.equal(answer.errorCode, 'RATE_LIMITED');
 	});
 
-	test('sign-ins of one grant are slowed down, after its proof only', async () => {
+	test('… what is refused after proofC counts too, and what the limit itself refuses does not', async () => {
+		const connection = await connect();
+		const stranger = await passkey();
+		const code = async (/** @type {any} */ options) =>
+			(await signInByHand(connection, grant, options)).errorCode;
+		assert.equal(await code({ by: stranger }), 'DID_MISMATCH');
+		s.clock.ahead = 10_000;
+		const old = { statement: await statementOf(key, me(), { flags: UP }) };
+		for (let i = 0; i < 4; i++) assert.equal(await code(old), 'STATEMENT_REFUSED');
+		// Until fewer than five lie within the last minute: that is when the first one is over.
+		for (let i = 0; i < 8; i++) {
+			const { answer } = await askSignIn(connection, grant, { consumerPeerId: me() });
+			assert.equal(answer.errorCode, 'RATE_LIMITED');
+			const ms = Number(answer.retryAfterMs);
+			assert.ok(ms > 45_000 && ms <= 50_000, String(ms));
+		}
+		s.clock.ahead = 61_000;
+		assert.equal((await signInByHand(connection, grant)).status, 'GRANTED');
+	});
+
+	test('… and it leaves a pending sign-in as it is', async () => {
+		const connection = await connect();
+		const wrong = { ...grant, secret: randomBytes(32) };
+		const refusedAsk = async () =>
+			(await askSignIn(connection, wrong, { consumerPeerId: me() })).answer.errorCode;
+		for (let i = 0; i < 4; i++) assert.equal(await refusedAsk(), 'SIGN_IN_FAILED');
+		const asked = await askSignIn(connection, grant, { consumerPeerId: me() });
+		assert.equal(asked.answer.status, 'PENDING');
+		assert.equal(await refusedAsk(), 'SIGN_IN_FAILED');
+		const statement = await statementOf(key, me());
+		const limited = await finishSignIn(connection, grant, asked, statement);
+		assert.equal(limited.answer.errorCode, 'RATE_LIMITED');
+		s.clock.ahead = 61_000;
+		const { answer } = await finishSignIn(connection, grant, asked, statement);
+		assert.equal(answer.status, 'GRANTED');
+	});
+
+	test('sign-ins of one grant are slowed down: thirty that were granted in a minute', async () => {
 		const connection = await connect();
 		const statement = await statementOf(key, me());
-		/** @type {any} */ let answer;
-		for (let i = 0; i < 31; i++) answer = await signInByHand(connection, grant, { statement });
+		for (let i = 0; i < 30; i++) {
+			const { status } = await signInByHand(connection, grant, { statement });
+			assert.equal(status, 'GRANTED', `sign-in ${i + 1}`);
+		}
+		const answer = await signInByHand(connection, grant, { statement });
 		assert.equal(answer.errorCode, 'RATE_LIMITED');
 		assert.ok(Number(answer.retryAfterMs) > 0 && Number(answer.retryAfterMs) <= 60_000);
 		// The session it had stays as it was.
 		assert.equal((await command(connection, 'status')).success, true);
+		// It is the last check: who does not open the grant does not learn of it.
+		const stranger = await passkey();
+		assert.equal(
+			(await signInByHand(connection, grant, { by: stranger })).errorCode,
+			'DID_MISMATCH'
+		);
+		// A refusal by it counts for the connection: with this one five.
+		for (let i = 0; i < 3; i++) await signInByHand(connection, grant, { statement });
+		const { answer: first } = await askSignIn(connection, grant, { consumerPeerId: me() });
+		assert.equal(first.errorCode, 'RATE_LIMITED');
+		s.clock.ahead = 61_000;
+		assert.equal((await signInByHand(connection, grant, { statement })).status, 'GRANTED');
+	});
+
+	test('… which a holder of the secret alone cannot spend', async () => {
+		const stranger = await passkey();
+		for (let i = 0; i < 8; i++) {
+			const connection = await connect();
+			for (let j = 0; j < 5; j++) {
+				const { errorCode } = await signInByHand(connection, grant, { by: stranger });
+				assert.equal(errorCode, 'DID_MISMATCH');
+			}
+			await connection.close();
+		}
+		assert.equal((await signInByHand(await connect(), grant)).status, 'GRANTED');
 	});
 
 	test('one session per connection: another grant takes its place, a sign-in that fails does not', async () => {
@@ -667,12 +732,17 @@ describe('the human decides about what was shown', () => {
 		]) {
 			assert.equal((await ask(changed.pair)).errorCode, 'INVITATION_USED');
 		}
-		// The same app after a reload: a new proof of the same DID is the same pairing.
-		const reloaded = await request({});
-		assert.equal((await ask(reloaded.pair)).status, 'PENDING');
-		const grant = await s.provider.approve(invitationId, { code: detail.sas });
-		assert.equal(grant?.did, key.did);
-		assert.equal((await ask(reloaded.pair)).grantId, grant?.grantId);
+		// Nor is a new proof of the same DID a repeat: every field but `timestamp` is equal in one.
+		assert.equal((await ask((await request({})).pair)).errorCode, 'INVITATION_USED');
+		const repeat = { ...shown.pair, timestamp: BigInt(Date.now() + 5000) };
+		assert.equal((await ask(repeat)).status, 'PENDING');
+		const inv = /** @type {any} */ (await s.store.invitations.get(invitationId));
+		assert.equal(inv.failures, 0, 'none of them is a failed request');
+		await s.provider.approve(invitationId, { code: detail.sas });
+		const { grantId } = await ask(repeat);
+		const [grant] = await s.provider.grants();
+		assert.equal(grant.did, key.did);
+		assert.equal(grant.grantId, grantId);
 		assert.equal(s.seen.events.filter((e) => e.type === 'pairing:pending').length, 1);
 		await s.provider.stop();
 	});
@@ -694,8 +764,8 @@ describe('the human decides about what was shown', () => {
 		await s.provider.deny(invitationId);
 		await assert.rejects(s.provider.approve(invitationId, { code: sas }));
 		// Without the name this invitation would grant at once.
-		assert.equal((await ask(plain.pair)).errorCode, 'PAIRING_DENIED');
-		assert.equal((await ask(named)).errorCode, 'INVITATION_USED');
+		assert.equal((await ask(plain.pair)).errorCode, 'INVITATION_USED');
+		assert.equal((await ask(named)).errorCode, 'PAIRING_DENIED');
 		assert.equal((await s.provider.grants()).length, 1);
 		await s.provider.stop();
 	});
@@ -747,10 +817,63 @@ describe('the human decides about what was shown', () => {
 		assert.equal(runs, 1);
 		await s.provider.stop();
 	});
+
+	test('… when it is idempotent, and only where the new grant has its scope', async () => {
+		/** @type {Record<string, number>} */ const runs = { create: 0, note: 0 };
+		/** @type {(v: unknown) => void} */ let release = () => {};
+		const gate = new Promise((r) => (release = r));
+		const slowly = (/** @type {string} */ name) => async () => {
+			const number = ++runs[name];
+			await gate;
+			return { number };
+		};
+		const s = serve({
+			commands: {
+				create: { scope: CREATE, idempotent: true, handler: slowly('create') },
+				note: { scope: READ, handler: slowly('note') }
+			}
+		});
+		await s.provider.start();
+		const old = await pairByHand(s.provider);
+		const first = await connect();
+		await signInByHand(first, old);
+		const creating = command(first, 'create', {}, 'request-1');
+		const noting = command(first, 'note', {}, 'request-2');
+		await until(() => runs.create === 1 && runs.note === 1);
+		const { uri, invitationId } = await s.provider.createInvitation({ scopes: [READ] });
+		const { pair, transcript } = await invitationRequest(providerNode, uri, {
+			consumerPeerId: me(),
+			key
+		});
+		const named = {
+			...pair,
+			replaceGrantId: old.grantId,
+			replaceProof: await replaceProof(old.secret, transcript)
+		};
+		await send(await connect(), { pair: named });
+		const { sas } = s.seen.events.findLast((e) => e.type === 'pairing:pending').detail;
+		await s.provider.approve(invitationId, { code: sas });
+		const grant = held((await send(await connect(), { pair: named })).pair);
+		const second = await connect();
+		assert.equal((await signInByHand(second, grant)).status, 'GRANTED');
+		// The new grant has no scope for it: neither while it runs nor afterwards.
+		const without = async () => (await command(second, 'create', {}, 'request-1')).errorCode;
+		assert.equal(await without(), 'SCOPE_MISSING');
+		const again = command(second, 'note', {}, 'request-2');
+		await until(() => runs.note === 2);
+		release(undefined);
+		// Both finish, although their grant is gone.
+		assert.deepEqual(JSON.parse((await creating).data), { number: 1 });
+		assert.deepEqual(JSON.parse((await noting).data), { number: 1 });
+		assert.deepEqual(JSON.parse((await again).data), { number: 2 }, 'not idempotent: runs again');
+		assert.equal(await without(), 'SCOPE_MISSING');
+		assert.equal(runs.create, 1);
+		await s.provider.stop();
+	});
 });
 
 describe('two pairings that name one grant', () => {
-	test('the first that is granted replaces it, the other is refused, also when both are approved at once', async () => {
+	test('the first that is fetched replaces it, the other is refused, also when both come at once', async () => {
 		// A store that takes its time, as one on a disk does.
 		const slow = () => {
 			const store = memoryStore();
@@ -784,13 +907,16 @@ describe('two pairings that name one grant', () => {
 			const { sas } = s.seen.events.findLast((e) => e.type === 'pairing:pending').detail;
 			pending.push({ invitationId, sas, named });
 		}
-		const results = await Promise.allSettled(
-			pending.map((p) => s.provider.approve(p.invitationId, { code: p.sas }))
+		await Promise.all(pending.map((p) => s.provider.approve(p.invitationId, { code: p.sas })));
+		assert.deepEqual(
+			(await s.provider.grants()).map((g) => g.grantId),
+			[grant.grantId]
 		);
-		assert.deepEqual(results.map((r) => r.status).sort(), ['fulfilled', 'rejected']);
+		const connections = [await connect(), await connect()];
+		const answers = await Promise.all(
+			pending.map(async (p, i) => (await send(connections[i], { pair: p.named })).pair)
+		);
 		assert.equal((await s.provider.grants()).length, 1);
-		const answers = [];
-		for (const p of pending) answers.push((await send(await connect(), { pair: p.named })).pair);
 		assert.deepEqual(answers.map((x) => x.errorCode).sort(), [
 			'ERROR_UNSPECIFIED',
 			'REPLACE_REFUSED'
@@ -812,22 +938,27 @@ describe('an approval that comes late', () => {
 		return { ...s, ask, approve: () => s.provider.approve(invitationId, { code: sas }) };
 	}
 
-	test('while the app asks: the grant is there at once', async () => {
-		const s = await waiting();
-		const grant = await s.approve();
-		assert.equal((await s.provider.grants())[0].grantId, grant?.grantId);
-		assert.equal((await s.ask()).grantId, grant?.grantId);
-		await s.provider.stop();
-	});
-
-	test('when the app has not asked for minutes: no grant until it asks again', async () => {
-		const s = await waiting();
-		s.clock.ahead = 180_000;
-		assert.equal(await s.approve(), undefined);
-		assert.deepEqual(await s.provider.grants(), []);
-		assert.equal((await s.ask()).status, 'GRANTED');
-		assert.equal((await s.provider.grants()).length, 1);
-		await s.provider.stop();
+	test('no grant until the app asks again, within two minutes', async () => {
+		for (const [later, answer] of /** @type {[number, string][]} */ ([
+			[119_000, 'GRANTED'],
+			[121_000, 'DENIED']
+		])) {
+			const s = await waiting();
+			s.clock.ahead = 180_000;
+			assert.equal(await s.approve(), undefined);
+			assert.deepEqual(await s.provider.grants(), []);
+			s.clock.ahead += later;
+			const got = await s.ask();
+			assert.equal(got.status, answer);
+			if (answer === 'DENIED') assert.equal(got.errorCode, 'INVITATION_USED');
+			assert.equal((await s.provider.grants()).length, answer === 'GRANTED' ? 1 : 0);
+			// The answer is repeated for two minutes of its own, from the grant.
+			s.clock.ahead += 2_000;
+			assert.equal((await s.ask()).status, answer);
+			s.clock.ahead += 119_000;
+			assert.equal((await s.ask()).errorCode, 'INVITATION_USED');
+			await s.provider.stop();
+		}
 	});
 
 	test('after the end of the invitation: refused', async () => {

@@ -26,6 +26,7 @@ export {
 } from './links.js';
 export {
 	STATEMENT_SECONDS,
+	inBandCommitment,
 	inBandTranscript,
 	invitationTranscript,
 	pairingProof,

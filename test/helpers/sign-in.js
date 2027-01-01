@@ -11,10 +11,13 @@ import { identify, identifyPush } from '@libp2p/identify';
 import { pbStream } from '@libp2p/utils';
 
 import {
+	inBandCommitment,
+	inBandTranscript,
 	invitationTranscript,
 	messages,
 	pairingProof,
 	parseInvitation,
+	shortAuthString,
 	signInAsk,
 	signInProofA,
 	signInProofC,
@@ -152,6 +155,45 @@ export async function until(cond, ms = 5000) {
 		if (Date.now() > end) throw new Error('timed out');
 		await new Promise((r) => setTimeout(r, 10));
 	}
+}
+
+/**
+ * Let the waits that `isOne` picks pass at once, and note them: a test of how long the library waits
+ * does not wait that long itself.
+ *
+ * @param {any} t the test @param {(ms: number) => boolean} isOne
+ * @returns {number[]} the waits so far, ms
+ */
+export function shortWaits(t, isOne) {
+	const real = globalThis.setTimeout;
+	/** @type {number[]} */ const waits = [];
+	t.after(() => (globalThis.setTimeout = real));
+	globalThis.setTimeout = /** @type {any} */ (
+		(/** @type {any} */ fn, /** @type {number} */ ms, /** @type {any[]} */ ...args) => {
+			if (!isOne(ms)) return real(fn, ms, ...args);
+			waits.push(ms);
+			return real(fn, 1, ...args);
+		}
+	);
+	return waits;
+}
+
+/**
+ * Let the time limits that `isOne` picks end after 50 ms, and note them.
+ *
+ * @param {any} t the test @param {(ms: number) => boolean} isOne
+ * @returns {number[]} the limits so far, ms
+ */
+export function shortLimits(t, isOne) {
+	const real = AbortSignal.timeout;
+	/** @type {number[]} */ const limits = [];
+	t.after(() => (AbortSignal.timeout = real));
+	AbortSignal.timeout = (ms) => {
+		if (!isOne(ms)) return real.call(AbortSignal, ms);
+		limits.push(ms);
+		return real.call(AbortSignal, 50);
+	};
+	return limits;
 }
 
 /**
@@ -295,6 +337,65 @@ export async function invitationRequest(
 			timestamp: BigInt(Date.now()),
 			signIn,
 			...more
+		}
+	};
+}
+
+/**
+ * Step 1 of an in-band pairing by hand, and the request of step 2 that goes with it.
+ *
+ * @param {(pair: any) => Promise<any>} ask sends a PairRequest, gives its answer
+ * @param {{ providerPeerId: string, consumerPeerId: string, key?: any, scopes?: string[], label?: string, signIn?: boolean, covers?: boolean, nonceC?: Uint8Array }} options
+ *   `signIn`: as sent; `covers`: the commitment covers the DID, as at a provider that offers sign-in
+ * @returns {Promise<{ first: any, reveal: any, transcript: Uint8Array, sas: string }>} `reveal` is
+ *   null when step 1 was refused
+ */
+export async function inBandByHand(
+	ask,
+	{
+		providerPeerId,
+		consumerPeerId,
+		key,
+		scopes = [READ],
+		label = 'Belege (Test)',
+		signIn = true,
+		covers = signIn,
+		nonceC = randomBytes(32),
+		extensionId = 'invoice'
+	}
+) {
+	const did = key?.did ?? '';
+	const common = { extensionId, scopes, label, signIn };
+	const first = await ask({
+		...common,
+		commitment: await inBandCommitment({ nonceC, did, signIn: covers }),
+		timestamp: BigInt(Date.now())
+	});
+	if (first.status !== 'PENDING') {
+		return { first, reveal: null, transcript: new Uint8Array(), sas: '' };
+	}
+	const transcript = inBandTranscript({
+		extensionId,
+		pairingId: first.pairingId,
+		providerPeerId,
+		consumerPeerId,
+		scopes,
+		did,
+		nonceC,
+		nonceP: first.nonce
+	});
+	const hash = await transcriptHash(transcript);
+	return {
+		first,
+		transcript,
+		sas: shortAuthString(hash),
+		reveal: {
+			...common,
+			pairingId: first.pairingId,
+			nonce: nonceC,
+			did,
+			didProof: key ? await key.assert(hash) : undefined,
+			timestamp: BigInt(Date.now())
 		}
 	};
 }

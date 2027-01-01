@@ -13,7 +13,21 @@ import {
 	encodeProviderLink,
 	memoryStore
 } from '../src/index.js';
-import { CREATE, MANIFEST, READ, UP, keyOf, node, passkey, until } from './helpers/sign-in.js';
+import { fromHex, randomBytes } from '../src/crypto.js';
+import {
+	CREATE,
+	MANIFEST,
+	READ,
+	UP,
+	askSignIn,
+	finishSignIn,
+	keyOf,
+	node,
+	passkey,
+	shortWaits,
+	statementOf,
+	until
+} from './helpers/sign-in.js';
 
 /** @type {any[]} */ let nodes;
 /** @type {Awaited<ReturnType<typeof passkey>>} */ let key;
@@ -68,7 +82,7 @@ function app(libp2p, { by = key, store, ...options } = {}) {
 		libp2p,
 		label: 'Belege (Test)',
 		did: by.did,
-		signDid: (hash) => by.assert(hash, UP),
+		signDid: (hash) => by.assert(hash),
 		signStatement: (hash, info) => {
 			signed.push(info);
 			return by.assert(hash);
@@ -535,6 +549,24 @@ describe('the end of a grant', () => {
 		assert.equal((await a.consumer.grants()).length, 1);
 	});
 
+	test('a grant that has expired is not ended at the provider, and the app drops it here', async () => {
+		await s.provider.stop();
+		s = serve(providerNode, { grantLifetimeMs: 60_000 });
+		await s.provider.start();
+		const grant = await pair(s, a);
+		await a.consumer.call(peer(), 'invoice', 'status');
+		s.clock.ahead = 61_000;
+		// Once on the connection that was signed in to it, once on a new one.
+		for (const next of [() => {}, () => consumerNode.hangUp(providerNode.peerId)]) {
+			await next();
+			await assert.rejects(a.consumer.unpair(peer(), 'invoice'), refusal('GRANT_EXPIRED'));
+			assert.equal((await a.consumer.grants()).length, 1);
+		}
+		assert.equal(await a.consumer.forgetGrant(grant.grantId), true);
+		assert.deepEqual(await a.consumer.grants(), []);
+		assert.equal((await s.provider.grants()).length, 1, 'listed until it is removed there');
+	});
+
 	test('GRANT_EXPIRED counts when the own record says so too', async () => {
 		await s.provider.stop();
 		s = serve(providerNode, { grantLifetimeMs: 60_000 });
@@ -556,5 +588,83 @@ describe('the end of a grant', () => {
 			later.consumer.call(peer(), 'invoice', 'status'),
 			refusal('GRANT_EXPIRED', { ownRecordExpired: true })
 		);
+	});
+});
+
+describe('a provider that limits sign-ins', () => {
+	/** The connection the next call uses, new and without a session. */
+	async function connected() {
+		await consumerNode.hangUp(providerNode.peerId);
+		return consumerNode.dial(providerNode.getMultiaddrs()[0]);
+	}
+	const me = () => consumerNode.peerId.toString();
+	/** Waits as long as a provider's limit lasts pass at once, on its clock too. @param {any} t */
+	const waitsOut = (t) =>
+		shortWaits(t, (ms) => {
+			if (ms <= 50_000 || ms > 60_000) return false;
+			s.clock.ahead = 61_000;
+			return true;
+		});
+
+	test('its limit per connection: the call waits as long as it was told, and then runs', async (t) => {
+		const grant = await pair(s, a);
+		const connection = await connected();
+		const wrong = { grantId: grant.grantId, secret: randomBytes(32) };
+		for (let i = 0; i < 5; i++) {
+			const { answer } = await askSignIn(connection, wrong, { consumerPeerId: me() });
+			assert.equal(answer.errorCode, 'SIGN_IN_FAILED');
+		}
+		const waits = waitsOut(t);
+		assert.deepEqual(await a.consumer.call(peer(), 'invoice', 'status'), { state: 'created' });
+		assert.equal(waits.length, 1);
+	});
+
+	/** Spend the 30 sign-ins of a minute. @param {string} grantId */
+	async function spend(grantId) {
+		const { secretHex } = await a.store.grants.get(`sign-in|${grantId}`);
+		const held = { grantId, secret: fromHex(secretHex) };
+		const connection = await consumerNode.dial(providerNode.getMultiaddrs()[0], { force: true });
+		const statement = await statementOf(key, me());
+		for (let i = 0; i < 30; i++) {
+			const asked = await askSignIn(connection, held, { consumerPeerId: me() });
+			const { answer } = await finishSignIn(connection, held, asked, statement);
+			assert.equal(answer.status, 'GRANTED');
+		}
+	}
+
+	test('its limit per grant: the same', async (t) => {
+		const grant = await pair(s, a);
+		await spend(grant.grantId);
+		await connected();
+		const waits = waitsOut(t);
+		assert.deepEqual(await a.consumer.call(peer(), 'invoice', 'status'), { state: 'created' });
+		assert.equal(waits.length, 1);
+	});
+
+	test('… and when that does not end, the app is told how long, after a few tries', async (t) => {
+		const grant = await pair(s, a);
+		await spend(grant.grantId);
+		await connected();
+		const waits = shortWaits(t, (ms) => ms > 50_000 && ms <= 60_000);
+		await assert.rejects(a.consumer.call(peer(), 'invoice', 'status'), (e) => {
+			const { retryAfterMs } = /** @type {any} */ (e).signIn;
+			assert.ok(retryAfterMs > 50_000 && retryAfterMs <= 60_000);
+			return refusal('RATE_LIMITED', { proved: true })(e);
+		});
+		assert.equal(waits.length, 2);
+		assert.deepEqual(s.ran, []);
+	});
+
+	test('… and a call that may not take that long ends when its signal does', async () => {
+		const grant = await pair(s, a);
+		await spend(grant.grantId);
+		await connected();
+		const from = Date.now();
+		await assert.rejects(
+			a.consumer.call(peer(), 'invoice', 'status', {}, { signal: AbortSignal.timeout(500) }),
+			(e) => /** @type {any} */ (e).name === 'TimeoutError'
+		);
+		assert.ok(Date.now() - from < 5_000);
+		assert.deepEqual(s.ran, []);
 	});
 });

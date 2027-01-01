@@ -103,7 +103,13 @@ sequenceDiagram
 
 No invitation: the provider's human opens a short window, the consumer asks,
 and both screens show a code derived from a commit–reveal transcript. The
-human types what the other app shows, and approves.
+human types what the other app shows, and approves. A window allows at most
+ten such pairings, whatever becomes of them.
+
+The commitment covers the consumer's DID at a provider that offers sign-in, so
+that every part of the transcript the consumer chooses is fixed before it
+learns `nonceP`. At one that does not, it is `SHA-256(nonceC)`, as in
+revision 2. The consumer goes by the manifest it fetches right before step 1.
 
 ```mermaid
 sequenceDiagram
@@ -115,15 +121,18 @@ sequenceDiagram
 
     H->>P: "Kopplung für 2 Minuten erlauben" (pairing window)
     U->>C: provider's PeerId, "Per Code verbinden"
-    C->>P: PairRequest step 1 (scopes, label, commitment = SHA-256(nonceC))
+    C->>P: manifest, on the connection of the pairing: signIn?
+    P-->>C: manifest
+    C->>P: PairRequest step 1 (scopes, label, commitment = SHA-256(nonceC ‖ did) or SHA-256(nonceC))
+    P->>P: window open, fewer than 10 started in it?
     P-->>C: PENDING (pairingId, nonceP)
-    C->>P: PairRequest step 2 (pairingId, nonceC, did?, didProof?)
-    P->>P: nonceC matches the commitment; transcript over both PeerIds, nonces, scopes
+    C->>P: PairRequest step 2 (pairingId, the same scopes and label, nonceC, did?, didProof?)
+    P->>P: nonceC and did match the commitment; transcript over both PeerIds, nonces, scopes, did
     P-->>H: pending pairing: label, scopes, code = SAS(transcript hash)
     C-->>U: the same code
     U-->>H: reads it out (or H compares)
     H->>P: types the code, "Zustimmen"
-    C->>P: step 2 again
+    C->>P: step 2 again, unchanged but for the timestamp
     P-->>C: GRANTED (grantId, scopes)
 ```
 

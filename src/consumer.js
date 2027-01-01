@@ -13,8 +13,8 @@ import { peerIdFromString } from '@libp2p/peer-id';
 import { multiaddr } from '@multiformats/multiaddr';
 import { pbStream } from '@libp2p/utils';
 
-import { NotSent, createSignIn, hasSecret, shownGrant } from './consumer-sign-in.js';
-import { fromHex, randomBytes, sha256, toBase64url, toHex } from './crypto.js';
+import { NotSent, both, createSignIn, hasSecret, shownGrant } from './consumer-sign-in.js';
+import { fromHex, randomBytes, toBase64url, toHex } from './crypto.js';
 import { canonicalDidKey } from './did.js';
 import { parseInvitation, parseProviderInput } from './links.js';
 import { ext } from './pb/messages.js';
@@ -32,9 +32,10 @@ import {
 	statedLimits
 } from './protocol.js';
 import { provesReplaced } from './sign-in.js';
-import { createStatements } from './statements.js';
+import { createStatements, until } from './statements.js';
 import { memoryStore } from './store.js';
 import {
+	inBandCommitment,
 	inBandTranscript,
 	invitationTranscript,
 	pairingProof,
@@ -49,8 +50,15 @@ const CHECK_INTERVAL_MS = 60_000;
  * relay. The try runs beside the calls: none waits for it.
  */
 const UPGRADE_INTERVAL_MS = 60_000;
-/** How often the request of a pairing is repeated when its answer was lost (ucep-auth.md §2.1). */
-const LOST_ANSWERS = 5;
+/**
+ * How long a pairing at a provider that offers sign-in is asked for when nobody answers
+ * (ucep-auth.md §5): this long after step 1 in-band, and this long after the end of the invitation.
+ * Until then a grant may wait to be fetched, or its answer be repeated.
+ */
+const ASK_IN_BAND_MS = 6 * 60_000;
+const ASK_PAST_INVITATION_MS = 4 * 60_000;
+/** The longest pause between two of those requests: a grant waits for 2 minutes only. */
+const MAX_ASK_PAUSE_MS = 5_000;
 /** What `withProvider` is told when the connection holds no session, although it signed in. */
 const AGAIN = Symbol('again');
 
@@ -131,9 +139,9 @@ function resultOf(c) {
 
 /**
  * @typedef {ConsumerGrant & { replaced?: string, keptBeside?: string }} Paired the grant of a
- *   pairing. `replaced`: the grantId it took the place of. `keptBeside`: a grant that was named or
- *   would have been, and that the provider did not take over: both stand now, and the app tells
- *   its user that this is another pairing, not the old one renewed (ucep-auth.md §5.3).
+ *   pairing. `replaced`: the grantId it took the place of. `keptBeside`: a grant that was named, and
+ *   that the provider granted without proving it back: both stand now, and the app tells its user
+ *   that this is another pairing, not the old one renewed (ucep-auth.md §5.3).
  */
 
 /**
@@ -144,7 +152,8 @@ function resultOf(c) {
  *   Ed25519 or a P-256 key; a P-256 key spelled with the uncompressed point is bound in the
  *   compressed spelling (`canonicalDidKey`)
  * @param {(transcriptHash: Uint8Array) => Promise<import('./did.js').DidProof>} [init.signDid] proves `did`
- *   in a pairing
+ *   in a pairing. A consumer that can sign in asks its passkey with `userVerification: 'required'`
+ *   here too: a provider that offers sign-in takes no other proof (§9)
  * @param {(hash: Uint8Array, info: import('./statements.js').StatementInfo) => Promise<import('./did.js').DidProof>} [init.signStatement]
  *   signs a statement with the key of `did` (ucep-auth.md §6.2): `hash` is what is signed. With a
  *   passkey it is the challenge of an assertion with `userVerification: 'required'`. It is asked
@@ -517,8 +526,9 @@ export function createConsumer({
 			};
 			await catalogue.set(key(peer, protocol), entry);
 			any = true;
-			// The manifest describes; it never instructs (§4).
-			fetchManifest(peer, protocol).catch(() => {});
+			// The manifest describes; it never instructs (§4). Nobody waits for this answer, so it
+			// may come after one on a connection that proved a grant.
+			fetchManifest(peer, protocol, undefined, { aside: true }).catch(() => {});
 		}
 		if (any) changed();
 	}
@@ -549,20 +559,25 @@ export function createConsumer({
 	 * @param {string} peer
 	 * @param {string} protocol
 	 * @param {import('@libp2p/interface').Connection} [on] ask on this connection
+	 * @param {{ aside?: boolean }} [options] `aside`: a look nobody waits for; its answer never takes
+	 *   the place of one that is proved
 	 */
-	async function fetchManifest(peer, protocol, on) {
+	async function fetchManifest(peer, protocol, on, { aside = false } = {}) {
 		const request = { manifest: { timestamp: BigInt(now()) } };
 		const { response, connection } = on
 			? { response: await exchangeOn(on, protocol, request), connection: on }
 			: await exchangeVia(peer, protocol, request, {});
 		const manifest = response.manifest?.manifest;
 		if (!manifest) throw new UcepError('INTERNAL', 'no manifest');
+		const { extensionId = '' } = parseProtocolId(protocol) ?? {};
+		const manifestProved = connection ? await signing.proved(connection, extensionId) : false;
+		// Read after that, so that what another answer brought meanwhile is seen.
 		const entry = await catalogue.get(key(peer, protocol));
-		if (entry) {
+		if (entry && !(aside && entry.manifestProved && !manifestProved)) {
 			await catalogue.set(key(peer, protocol), {
 				...entry,
 				manifest,
-				manifestProved: Boolean(connection && signing.proved(connection, entry.extensionId)),
+				manifestProved,
 				lastSeen: now()
 			});
 			changed();
@@ -645,8 +660,14 @@ export function createConsumer({
 		return g;
 	}
 
-	/** @param {number} ms */
-	const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+	/** @param {number} ms @param {AbortSignal} [signal] ends the wait, with its reason */
+	async function wait(ms, signal) {
+		/** @type {any} */ let timer;
+		const over = new Promise((resolve) => {
+			timer = setTimeout(resolve, ms);
+		});
+		await until(over, signal).finally(() => clearTimeout(timer));
+	}
 
 	/**
 	 * Dial a peer and wait until identify has told its protocols.
@@ -736,9 +757,17 @@ export function createConsumer({
 	async function withProvider(peer, extensionId, { grantId, version, signal }, run) {
 		/** @type {Map<string, unknown>} */
 		const refusals = new Map();
+		/** @type {Map<string, number>} */
+		const waited = new Map();
 		for (let attempt = 0; ; attempt++) {
 			const last = attempt + 1 >= signing.TRIES;
-			const at = await signing.reach(peer, extensionId, { grantId, version, signal, refusals });
+			const at = await signing.reach(peer, extensionId, {
+				grantId,
+				version,
+				signal,
+				refusals,
+				waited
+			});
 			try {
 				const result = await run(at, last);
 				if (result !== AGAIN) return /** @type {T} */ (result);
@@ -918,37 +947,73 @@ export function createConsumer({
 			: {};
 
 	/**
+	 * A signal that aborts `ms` after another one did.
+	 *
+	 * @param {AbortSignal | undefined} signal @param {number} ms
+	 */
+	function shortlyAfter(signal, ms) {
+		if (!signal) return { signal: undefined, clear: () => {} };
+		const later = new AbortController();
+		/** @type {any} */ let timer;
+		const begin = () => (timer = setTimeout(() => later.abort(signal.reason), ms));
+		signal.addEventListener('abort', begin, { once: true });
+		const clear = () => {
+			clearTimeout(timer);
+			signal.removeEventListener('abort', begin);
+		};
+		return { signal: later.signal, clear };
+	}
+
+	/**
 	 * Send the PairRequest, and the same one again after each PENDING, until it is decided.
+	 *
+	 * A provider that offers sign-in makes the grant when this fetches it, and keeps the approval for
+	 * 2 minutes (ucep-auth.md §2.1). This cannot know when the human approved, so there it asks until
+	 * it is answered, also when a stream or a connection broke in between (§5).
+	 *
+	 * `signal` ends it between two requests. One that is on its way has a moment more: when it brings
+	 * the grant, the provider has made that already and ended the one it replaces, so to throw it away
+	 * would lose both.
 	 *
 	 * @param {string} peer
 	 * @param {string} protocol
 	 * @param {any} request
-	 * @param {{ timeoutMs: number, repeat: boolean, onPending?: () => void }} options `repeat`: this
-	 *   provider answers a repeat of the granted request once more (§2.1), so an answer that was
-	 *   lost is asked for again
+	 * @param {{ timeoutMs: number, askUntil: number | null, signal?: AbortSignal, onPending?: () => void }} options
+	 *   `askUntil`: ms, when this gives up while nobody answers; null at a provider that does not offer
+	 *   sign-in, where a lost answer is lost and `timeoutMs` holds
 	 * @returns {Promise<any>} the GRANTED
 	 */
-	async function decided(peer, protocol, request, { timeoutMs, repeat, onPending }) {
-		const until = now() + timeoutMs;
+	async function decided(peer, protocol, request, { timeoutMs, askUntil, signal, onPending }) {
+		const waitUntil = now() + timeoutMs;
 		let lost = 0;
 		for (;;) {
+			signal?.throwIfAborted();
 			/** @type {any} */ let p;
+			const last = shortlyAfter(signal, TIMEOUTS.lastAnswer);
 			try {
-				p = pairResult(await exchange(peer, protocol, request));
+				const limit = both(last.signal, AbortSignal.timeout(TIMEOUTS.answer));
+				p = pairResult(await exchange(peer, protocol, request, { signal: limit }));
 				lost = 0;
 			} catch (error) {
-				if (!repeat || error instanceof UcepError || ++lost > LOST_ANSWERS) throw error;
-				await wait(signInPauseMs * lost);
+				signal?.throwIfAborted();
+				if (askUntil === null || error instanceof UcepError || now() >= askUntil) throw error;
+				await wait(Math.min(signInPauseMs * ++lost, MAX_ASK_PAUSE_MS), signal);
 				continue;
+			} finally {
+				last.clear();
 			}
 			if (p.status === 'GRANTED') return p;
+			signal?.throwIfAborted();
 			if (p.status !== 'PENDING') {
 				const code = errorCodeOf(p.errorCode, 'PAIRING_DENIED');
 				throw new UcepError(code, p.error || code);
 			}
 			onPending?.();
-			if (now() > until) throw new UcepError('PAIRING_UNKNOWN', 'no answer in time');
-			await wait(Number(p.retryAfterMs || 1000n));
+			const pause = Number(p.retryAfterMs || 1000n);
+			if (askUntil === null && now() > waitUntil) {
+				throw new UcepError('PAIRING_UNKNOWN', 'no answer in time');
+			}
+			await wait(askUntil === null ? pause : Math.min(pause, MAX_ASK_PAUSE_MS), signal);
 		}
 	}
 
@@ -963,9 +1028,10 @@ export function createConsumer({
 	 * @param {StoredSignInGrant | null} g.named
 	 * @param {Uint8Array} g.transcript
 	 * @param {string[]} [g.addrs]
+	 * @param {boolean} [g.copied] the secret of `named` may have been copied (§5.3)
 	 * @returns {Promise<Paired>}
 	 */
-	async function keep({ peer, extensionId, p, offered, named, transcript, addrs = [] }) {
+	async function keep({ peer, extensionId, p, offered, named, transcript, addrs = [], copied }) {
 		const secret = p.grantSecret;
 		if (!secret?.length && !offered && !(await signing.heldFor(peer, extensionId)).length) {
 			return keepGrant(peer, extensionId, p);
@@ -987,9 +1053,11 @@ export function createConsumer({
 		const at = now();
 		// The addresses of the grant it replaces stay with it, the former ones too. They were its
 		// provider's, and at an address this consumer knows nothing is sent before the peer there
-		// proved the grant.
-		const others = replaced ? named.addresses.filter((a) => a.peerId !== peer) : [];
+		// proved the grant. Where the old secret may have been copied, one of them may be the
+		// copier's: then all but this one become former ones.
+		const old = replaced ? named.addresses.filter((a) => a.peerId !== peer) : [];
 		const before = replaced ? named.addresses.find((a) => a.peerId === peer) : undefined;
+		const former = replaced ? named.formerPeerIds.filter((x) => x !== peer) : [];
 		/** @type {StoredSignInGrant} */
 		const g = {
 			signIn: true,
@@ -1007,25 +1075,69 @@ export function createConsumer({
 					provedAt: at,
 					failingSince: 0
 				},
-				...others
+				...(copied ? [] : old)
 			],
-			formerPeerIds: replaced ? named.formerPeerIds.filter((x) => x !== peer) : [],
+			formerPeerIds: copied ? [...new Set([...former, ...old.map((a) => a.peerId)])] : former,
 			createdAt: at,
 			secretHex: toHex(secret)
 		};
 		await signing.add(g);
 		// Only what proves the old secret back ends the old record (§5.3).
-		if (replaced) await signing.drop(named.grantId);
+		if (replaced) {
+			await signing.drop(named.grantId);
+			await unproved(extensionId, [peer, ...former, ...old.map((a) => a.peerId)]);
+		}
 		// A grant of the old kind is revoked by a provider that offers sign-in (§6.1).
 		await grants.delete(grantKey(peer, extensionId));
 		return {
 			.../** @type {SignInGrant} */ (shownGrant(g)),
-			...(named ? (replaced ? { replaced: named.grantId } : beside(named)) : {})
+			...(named ? (replaced ? { replaced: named.grantId } : { keptBeside: named.grantId }) : {})
 		};
 	}
 
-	/** @param {StoredSignInGrant} g */
-	const beside = (g) => ({ keptBeside: g.grantId });
+	/**
+	 * What a peer proved under a secret that was replaced does not count any more (§5.3): the
+	 * manifests it was the provider for are fetched again, once the new grant is proved there.
+	 *
+	 * @param {string} extensionId @param {string[]} peers
+	 */
+	async function unproved(extensionId, peers) {
+		for (const e of await catalogue.values()) {
+			if (e.extensionId !== extensionId || !e.manifestProved || !peers.includes(e.peerId)) continue;
+			await catalogue.set(key(e.peerId, e.protocol), { ...e, manifestProved: false });
+		}
+	}
+
+	/**
+	 * Step 1 of an in-band pairing (ucep-auth.md §5.2). Which commitment holds follows from `signIn` in
+	 * the manifest, so that is fetched right before, on the connection of the pairing: one from
+	 * earlier may be out of date, also after the user was asked for a statement in between.
+	 *
+	 * @param {string} peer @param {string} protocol
+	 * @param {boolean} offered what the commitment was made for
+	 * @param {any} request
+	 */
+	async function commit(peer, protocol, offered, request) {
+		// It commits to `nonceC` alone; a provider that offers sign-in refuses it before that.
+		if (!canSignIn) return exchange(peer, protocol, request);
+		for (let last = false; ; last = true) {
+			const connection = await connect(peer, [], AbortSignal.timeout(TIMEOUTS.answer));
+			try {
+				const manifest = await fetchManifest(peer, protocol, connection);
+				if (Boolean(manifest.signIn) !== offered) {
+					throw new UcepError(
+						'PAIRING_DISABLED',
+						'the provider began or stopped to offer sign-in just now: pair again'
+					);
+				}
+				return await exchangeOn(connection, protocol, request);
+			} catch (error) {
+				// Nothing was sent there: once more, on the connection there is then.
+				if (!(error instanceof NotSent)) throw error;
+				if (last) throw error.cause;
+			}
+		}
+	}
 
 	/**
 	 * Pair in-band (ucep-auth.md §5.2). Show the code `onCode` receives,
@@ -1033,32 +1145,32 @@ export function createConsumer({
 	 *
 	 * @param {string} peer
 	 * @param {string} extensionId
-	 * @param {{ scopes: string[], onCode: (sas: string) => void, timeoutMs?: number, replace?: string | false }} options
+	 * @param {{ scopes: string[], onCode: (sas: string) => void, timeoutMs?: number, signal?: AbortSignal, replace?: string | false }} options
+	 *   `timeoutMs`, `signal`: as with an invitation
 	 *   `replace`: as with an invitation, but a grant is named only at the PeerId at which it was
-	 *   paired; elsewhere it takes an invitation (§5.3). When the provider refuses a grant the
-	 *   app did not choose itself, the pairing starts anew without it, and `onCode` is called
-	 *   again, with the code that counts.
+	 *   paired; elsewhere it takes an invitation (§5.3). After a pairing that failed this starts no
+	 *   other one: the app's user does (§5.2 step 3).
 	 * @returns {Promise<Paired>}
 	 */
-	async function pairInBand(peer, extensionId, { scopes, onCode, timeoutMs = 120_000, replace }) {
+	async function pairInBand(
+		peer,
+		extensionId,
+		{ scopes, onCode, timeoutMs = 120_000, signal, replace }
+	) {
 		const bound = boundDid();
 		const protocol = await protocolOf(peer, extensionId);
 		// What the provider says now: it may have begun to offer sign-in since it was met.
-		const manifest = canSignIn
-			? await fetchManifest(peer, protocol).catch(
-					async () => (await catalogue.get(key(peer, protocol)))?.manifest ?? null
-				)
-			: null;
+		const manifest = canSignIn ? await until(fetchManifest(peer, protocol), signal) : null;
 		const offered = await offersSignIn(peer, extensionId, manifest);
 		const named = await grantToReplace(peer, extensionId, replace, { inBand: true, offered });
 		const nonceC = randomBytes(32);
 		const first = pairResult(
-			await exchange(peer, protocol, {
+			await commit(peer, protocol, offered, {
 				pair: {
 					extensionId,
 					scopes,
 					label,
-					commitment: await sha256(nonceC),
+					commitment: await inBandCommitment({ nonceC, did: bound, signIn: offered }),
 					timestamp: BigInt(now()),
 					signIn: canSignIn
 				}
@@ -1068,6 +1180,7 @@ export function createConsumer({
 			const code = errorCodeOf(first.errorCode, 'PAIRING_DENIED');
 			throw new UcepError(code, first.error || code);
 		}
+		const askUntil = offered ? now() + ASK_IN_BAND_MS : null;
 		const transcript = inBandTranscript({
 			extensionId,
 			pairingId: first.pairingId,
@@ -1079,6 +1192,8 @@ export function createConsumer({
 			nonceP: first.nonce
 		});
 		const hash = await transcriptHash(transcript);
+		// Whoever ended it is asked for no signature.
+		signal?.throwIfAborted();
 		const reveal = {
 			pair: {
 				extensionId,
@@ -1094,30 +1209,8 @@ export function createConsumer({
 			}
 		};
 		onCode(shortAuthString(hash));
-		let waits = false;
-		try {
-			const p = await decided(peer, protocol, reveal, {
-				timeoutMs,
-				repeat: offered,
-				onPending: () => (waits = true)
-			});
-			return await keep({ peer, extensionId, p, offered, named, transcript });
-		} catch (error) {
-			const goOn =
-				error instanceof UcepError &&
-				error.code === 'REPLACE_REFUSED' &&
-				named &&
-				replace === undefined &&
-				!waits;
-			if (!goOn) throw error;
-			const paired = await pairInBand(peer, extensionId, {
-				scopes,
-				onCode,
-				timeoutMs,
-				replace: false
-			});
-			return { ...paired, ...beside(named) };
-		}
+		const p = await decided(peer, protocol, reveal, { timeoutMs, askUntil, signal });
+		return keep({ peer, extensionId, p, offered, named, transcript });
 	}
 
 	return {
@@ -1280,20 +1373,32 @@ export function createConsumer({
 		 * statement and for the binding (§6.4).
 		 *
 		 * @param {string} text the invitation URI or link
-		 * @param {{ scopes?: string[], onCode?: (sas: string) => void, timeoutMs?: number, replace?: string | false }} [options]
+		 * @param {{ scopes?: string[], onCode?: (sas: string) => void, timeoutMs?: number, signal?: AbortSignal, replace?: string | false, copied?: boolean }} [options]
+		 *   `signal`: for the app's user to end the pairing; what the provider's human approves after
+		 *   that is not fetched, and nothing is granted.
+		 *   `timeoutMs`: how long to wait for the human at a provider that does not offer sign-in. At
+		 *   one that does, this asks until it is answered; when nobody answers, until 4 minutes after
+		 *   the invitation's end, in-band until 6 minutes after the start (ucep-auth.md §5).
 		 *   `replace`: the `grantId` of a grant to sign in to that this pairing takes the place of
 		 *   (§5.3), for more scopes, a later expiry or a new secret; the provider's human confirms
-		 *   it. Without it: the one such grant this consumer holds for the invitation's PeerId, and
-		 *   when the provider does not hold it any more, the pairing goes on without it
-		 *   (`keptBeside`). `false`: name none.
+		 *   it. Without it: the one such grant this consumer holds for the invitation's PeerId.
+		 *   `false`: name none. When the provider refuses the named grant this throws
+		 *   `REPLACE_REFUSED`, and the app may offer its user to pair without it.
+		 *   `copied`: the secret of the grant this pairing replaces may have been copied, and one of
+		 *   its addresses may be the copier's. Nothing is sent to them any more: the new grant keeps
+		 *   the invitation's PeerId alone, and `addGrantAddress` adds another one again (§5.3)
 		 * @returns {Promise<Paired>}
 		 */
-		async pairWithInvitation(text, { scopes, onCode, timeoutMs = 120_000, replace } = {}) {
+		async pairWithInvitation(
+			text,
+			{ scopes, onCode, timeoutMs = 120_000, signal, replace, copied = false } = {}
+		) {
 			const inv = parseInvitation(text);
 			if (Math.floor(now() / 1000) > inv.expiresAt) throw new UcepError('INVITATION_EXPIRED');
 			const bound = boundDid();
 			const requested = scopes ?? inv.scopes;
-			const { connection, protocols } = await dialIdentified(inv.providerPeerId, inv.addrs);
+			const dialled = dialIdentified(inv.providerPeerId, inv.addrs);
+			const { connection, protocols } = await until(dialled, signal);
 			// Only the peer the invitation names (§5.1, step 2).
 			if (connection.remotePeer.toString() !== inv.providerPeerId) {
 				throw new UcepError('PAIRING_PROOF_INVALID', 'another peer answered');
@@ -1302,7 +1407,10 @@ export function createConsumer({
 			const { extensionId } = inv;
 			const protocol = protocols.find((p) => parseProtocolId(p)?.extensionId === extensionId);
 			if (!protocol) throw new UcepError('UNKNOWN_EXTENSION');
-			const manifest = await fetchManifest(peer, protocol).catch(() => null);
+			const manifest = await until(
+				fetchManifest(peer, protocol).catch(() => null),
+				signal
+			);
 			if (
 				manifest &&
 				(manifest.ucepVersion < PAIRING_SINCE || !manifest.pairingModes.includes('INVITATION'))
@@ -1311,6 +1419,9 @@ export function createConsumer({
 			}
 			const offered = await offersSignIn(peer, extensionId, manifest);
 			const named = await grantToReplace(peer, extensionId, replace, { inBand: false, offered });
+			if (copied && !named) {
+				throw new UcepError('REPLACE_REFUSED', 'say in `replace` which grant may have been copied');
+			}
 			const transcript = invitationTranscript({
 				extensionId,
 				invitationId: inv.invitationId,
@@ -1320,6 +1431,8 @@ export function createConsumer({
 				did: bound
 			});
 			const hash = await transcriptHash(transcript);
+			// Whoever ended it is asked for no signature.
+			signal?.throwIfAborted();
 			const pair = {
 				extensionId,
 				invitationId: inv.invitationId,
@@ -1329,40 +1442,25 @@ export function createConsumer({
 				did: bound,
 				didProof: bound && signDid ? await signDid(hash) : undefined,
 				timestamp: BigInt(now()),
-				signIn: canSignIn
+				signIn: canSignIn,
+				...(await replaceFields(named, transcript))
 			};
 			let told = false;
 			const options = {
 				timeoutMs,
-				repeat: offered,
+				// Not by the invitation's end alone: the clocks of two devices differ.
+				askUntil: offered
+					? Math.max(inv.expiresAt * 1000 + ASK_PAST_INVITATION_MS, now() + ASK_IN_BAND_MS)
+					: null,
+				signal,
 				onPending: () => {
 					if (!told) onCode?.(shortAuthString(hash));
 					told = true;
 				}
 			};
-			const kept = { peer, extensionId, offered, transcript, addrs: inv.addrs };
-			try {
-				const p = await decided(
-					peer,
-					protocol,
-					{ pair: { ...pair, ...(await replaceFields(named, transcript)) } },
-					options
-				);
-				return await keep({ ...kept, p, named });
-			} catch (error) {
-				// Refused at the first check: the invitation is as it was, and the grant that the
-				// app did not choose itself is not at the provider any more (§5.3, "After a
-				// refusal").
-				const goOn =
-					error instanceof UcepError &&
-					error.code === 'REPLACE_REFUSED' &&
-					named &&
-					replace === undefined &&
-					!told;
-				if (!goOn) throw error;
-				const p = await decided(peer, protocol, { pair }, options);
-				return { ...(await keep({ ...kept, p, named: null })), ...beside(named) };
-			}
+			const p = await decided(peer, protocol, { pair }, options);
+			const { addrs } = inv;
+			return keep({ peer, extensionId, p, offered, named, transcript, addrs, copied });
 		},
 
 		pairInBand,
@@ -1370,7 +1468,8 @@ export function createConsumer({
 		/**
 		 * End a pairing at the provider, and drop the grant here. A grant with a secret is ended on
 		 * a connection that signed in to it (ucep-auth.md §8), and stays here when the provider did
-		 * not end it: `forgetGrant` drops it all the same.
+		 * not end it: `forgetGrant` drops it all the same. So it is with a grant that has expired:
+		 * nobody can sign in to it, and this rejects with `GRANT_EXPIRED`.
 		 *
 		 * @param {string} peer @param {string} extensionId
 		 * @param {{ grantId?: string, signal?: AbortSignal }} [options] `grantId`: which one, when

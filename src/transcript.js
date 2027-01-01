@@ -59,6 +59,17 @@ export function inBandTranscript(p) {
 	);
 }
 
+/**
+ * The commitment of an in-band pairing (§5.2, step 1). At a provider that offers sign-in it covers
+ * the DID of step 2 beside `nonceC`, so that every part of the transcript the consumer chooses is
+ * fixed before it learns `nonceP`; elsewhere `nonceC` alone, as in revision 2. The provider goes
+ * by whether it offers sign-in, the consumer by `signIn` in the manifest.
+ *
+ * @param {{ nonceC: Uint8Array, did?: string, signIn: boolean }} p `did`: the DID of step 2
+ */
+export const inBandCommitment = ({ nonceC, did = '', signIn }) =>
+	sha256(signIn ? concat(nonceC, utf8(did)) : nonceC);
+
 /** HMAC-SHA256(secret, transcript) @param {Uint8Array} secret @param {Uint8Array} transcript */
 export const pairingProof = (secret, transcript) => hmacSha256(secret, transcript);
 

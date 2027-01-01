@@ -226,6 +226,42 @@ export async function verifyDidProof(did, proof, transcriptHash) {
 }
 
 /**
+ * The checks on the DID of a pairing, in both modes (§5.1 checks 6 and 7, §5.2 checks 3 and 4).
+ *
+ * At a provider that offers sign-in, the DID's key signs the statements afterwards, so its proof has
+ * to be of a kind that a statement may have (§9): `WEBAUTHN` with the UV flag beside the UP flag, or
+ * `RAW` where the extension's document allows it. Otherwise the consumer would pair and then never
+ * sign in. A provider that does not offer sign-in asks for the UP flag only.
+ *
+ * @param {object} p
+ * @param {string | undefined} p.did
+ * @param {DidProof | undefined} p.proof
+ * @param {Uint8Array} p.transcriptHash
+ * @param {boolean} p.signIn the provider offers sign-in
+ * @param {boolean} [p.allowRaw] the extension's document allows a RAW statement
+ * @param {boolean} [p.required] the extension's document requires a DID
+ * @returns {Promise<'DID_REQUIRED' | 'DID_SIGNATURE_INVALID' | null>} null when the pairing may go on
+ */
+export async function refusesDid({
+	did,
+	proof,
+	transcriptHash,
+	signIn,
+	allowRaw = false,
+	required = false
+}) {
+	if (!did) return signIn || required ? 'DID_REQUIRED' : null;
+	if (signIn) {
+		if (proof?.format === 'RAW' && !allowRaw) return 'DID_REQUIRED';
+		// Too short to hold flags: a proof that does not verify, below.
+		const authData = proof?.format === 'WEBAUTHN' ? proof.authenticatorData : undefined;
+		if (authData && authData.length >= 37 && (authData[32] & FLAG_UV) === 0) return 'DID_REQUIRED';
+	}
+	const verified = await verifyDidProof(did, /** @type {DidProof} */ (proof ?? {}), transcriptHash);
+	return verified ? null : 'DID_SIGNATURE_INVALID';
+}
+
+/**
  * @typedef {'form' | 'proof-format' | 'proof' | 'user-verification' | 'peer' | 'lifetime' | 'issued-ahead' | 'ended'} StatementRule
  *   why a statement is refused; the names of the spec's test vectors
  */

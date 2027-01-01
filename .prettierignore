@@ -1,2 +1,3 @@
 src/pb/messages.js
 src/pb/messages.proto
+test/fixtures/
