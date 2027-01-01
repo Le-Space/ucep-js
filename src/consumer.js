@@ -1468,7 +1468,8 @@ export function createConsumer({
 		/**
 		 * End a pairing at the provider, and drop the grant here. A grant with a secret is ended on
 		 * a connection that signed in to it (ucep-auth.md §8), and stays here when the provider did
-		 * not end it: `forgetGrant` drops it all the same.
+		 * not end it: `forgetGrant` drops it all the same. So it is with a grant that has expired:
+		 * nobody can sign in to it, and this rejects with `GRANT_EXPIRED`.
 		 *
 		 * @param {string} peer @param {string} extensionId
 		 * @param {{ grantId?: string, signal?: AbortSignal }} [options] `grantId`: which one, when

@@ -549,6 +549,24 @@ describe('the end of a grant', () => {
 		assert.equal((await a.consumer.grants()).length, 1);
 	});
 
+	test('a grant that has expired is not ended at the provider, and the app drops it here', async () => {
+		await s.provider.stop();
+		s = serve(providerNode, { grantLifetimeMs: 60_000 });
+		await s.provider.start();
+		const grant = await pair(s, a);
+		await a.consumer.call(peer(), 'invoice', 'status');
+		s.clock.ahead = 61_000;
+		// Once on the connection that was signed in to it, once on a new one.
+		for (const next of [() => {}, () => consumerNode.hangUp(providerNode.peerId)]) {
+			await next();
+			await assert.rejects(a.consumer.unpair(peer(), 'invoice'), refusal('GRANT_EXPIRED'));
+			assert.equal((await a.consumer.grants()).length, 1);
+		}
+		assert.equal(await a.consumer.forgetGrant(grant.grantId), true);
+		assert.deepEqual(await a.consumer.grants(), []);
+		assert.equal((await s.provider.grants()).length, 1, 'listed until it is removed there');
+	});
+
 	test('GRANT_EXPIRED counts when the own record says so too', async () => {
 		await s.provider.stop();
 		s = serve(providerNode, { grantLifetimeMs: 60_000 });
